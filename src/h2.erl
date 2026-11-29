@@ -208,6 +208,9 @@ connect(Host, Port) ->
     connect(Host, Port, #{}).
 
 %% @doc Connect to an HTTP/2 server with options.
+%% The connection is not linked to the caller, its owner: it monitors the
+%% owner, stops when the owner exits, and reports every close, the server's
+%% included, with `{h2, Conn, {closed, Reason}}'.
 -spec connect(string() | binary(), inet:port_number(), connect_opts()) ->
     {ok, connection()} | {error, term()}.
 connect(Host, Port, Opts) when is_binary(Host) ->
@@ -277,7 +280,10 @@ start_connection(Mode, Socket, Opts) ->
                           notify_stream_available, max_body_size,
                           goaway_timeout], Opts),
     Timeout = maps:get(timeout, Opts, ?DEFAULT_TIMEOUT_MS),
-    case h2_connection:start_link(Mode, Socket, ConnOpts) of
+    %% Not linked: the connection monitors us and reports every close with
+    %% `{closed, Reason}', so a server closing it does not kill the caller.
+    %% Without the link, each failure below must stop the connection.
+    case h2_connection:start(Mode, Socket, self(), ConnOpts) of
         {ok, Pid} ->
             %% Transfer socket ownership to connection process
             Transport = case is_ssl_socket(Socket) of
@@ -290,8 +296,7 @@ start_connection(Mode, Socket, Opts) ->
             end,
             case TransferResult of
                 ok ->
-                    _ = h2_connection:activate(Pid),
-                    case h2_connection:wait_connected(Pid, Timeout) of
+                    case activate(Pid, Timeout) of
                         ok ->
                             {ok, Pid};
                         {error, Reason} ->
@@ -305,6 +310,17 @@ start_connection(Mode, Socket, Opts) ->
             end;
         {error, Reason} ->
             {error, Reason}
+    end.
+
+%% activate/1 is a call, which exits when the connection is gone. Return an
+%% error instead, so the caller stops the connection rather than leaving it
+%% running. wait_connected/2 already turns its own exits into errors.
+activate(Pid, Timeout) ->
+    try
+        _ = h2_connection:activate(Pid),
+        h2_connection:wait_connected(Pid, Timeout)
+    catch
+        exit:{Reason, {gen_statem, call, _}} -> {error, Reason}
     end.
 
 close_socket(ssl, Socket) -> ssl:close(Socket);

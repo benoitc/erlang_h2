@@ -25,7 +25,7 @@
 -behaviour(gen_statem).
 
 %% API
--export([start_link/3, start_link/4]).
+-export([start/4, start_link/3, start_link/4]).
 -export([activate/1]).
 -export([wait_connected/1, wait_connected/2]).
 -export([send_request/4, send_request/5, send_request_headers/3, send_request_headers/4,
@@ -180,11 +180,12 @@
     socket :: gen_tcp:socket() | ssl:sslsocket(),
     transport :: gen_tcp | ssl,
     owner :: pid(),
-    %% Monitor on the current owner, installed by controlling_process/2.
-    %% The initial owner is reached via the start_link bidirectional link;
-    %% subsequent owners are tracked via monitor so a dead owner is
-    %% detected even when no link exists.
-    owner_monitor = undefined :: undefined | reference(),
+    %% Monitor on the current owner, taken in init/1 and moved by
+    %% controlling_process/2. A connection from start/4 has no link, so this
+    %% is how it learns that its owner died. When the owner is also the
+    %% start_link parent, the parent's exit arrives first and gen_statem
+    %% stops on it.
+    owner_monitor :: reference(),
     buffer = <<>> :: binary(),
 
     %% The most body bytes one stream may receive (`max_body_size`), or
@@ -298,6 +299,18 @@
 %% API Functions
 %% ============================================================================
 
+%% @doc Start a connection as start_link/4 does, without the link. The
+%% connection monitors `Owner' and stops with `{shutdown, {owner_exit,
+%% Reason}}' when it exits. It tells the owner of every close with
+%% `{h2, Conn, {closed, Reason}}', so its exit never reaches the owner as a
+%% signal. Hand `Socket' to the returned process, then call activate/1.
+-spec start(client | server, gen_tcp:socket() | ssl:sslsocket(), pid(), map()) -> {ok, pid()} | {error, term()}.
+start(Mode, Socket, Owner, Opts) ->
+    case check_opts(Opts) of
+        ok -> gen_statem:start(?MODULE, {Mode, Socket, Owner, Opts}, []);
+        Error -> Error
+    end.
+
 %% @doc Start a connection as a client.
 -spec start_link(client, gen_tcp:socket() | ssl:sslsocket(), map()) -> {ok, pid()} | {error, term()}.
 start_link(client, Socket, Opts) ->
@@ -306,11 +319,17 @@ start_link(client, Socket, Opts) ->
 %% @doc Start a connection with explicit owner.
 -spec start_link(client | server, gen_tcp:socket() | ssl:sslsocket(), pid(), map()) -> {ok, pid()} | {error, term()}.
 start_link(Mode, Socket, Owner, Opts) ->
-    %% Validated here rather than in init/1: a {stop, _} from init/1 would
-    %% log a crash report for what is a caller error.
+    case check_opts(Opts) of
+        ok -> gen_statem:start_link(?MODULE, {Mode, Socket, Owner, Opts}, []);
+        Error -> Error
+    end.
+
+%% Validated before the start rather than in init/1: a {stop, _} from
+%% init/1 would log a crash report for what is a caller error.
+check_opts(Opts) ->
     case maps:get(connection_window_size, Opts, ?DEFAULT_INITIAL_WINDOW_SIZE) of
         V when is_integer(V), V >= ?DEFAULT_INITIAL_WINDOW_SIZE, V =< ?MAX_WINDOW_SIZE ->
-            gen_statem:start_link(?MODULE, {Mode, Socket, Owner, Opts}, []);
+            ok;
         V ->
             {error, {invalid_option, {connection_window_size, V}}}
     end.
@@ -587,6 +606,9 @@ init({Mode, Socket, Owner, Opts}) ->
         socket = Socket,
         transport = Transport,
         owner = Owner,
+        %% An owner that is already dead gives an immediate 'DOWN', so the
+        %% connection cannot outlive it.
+        owner_monitor = erlang:monitor(process, Owner),
         local_settings = LocalSettings,
         peer_settings = PeerSettings,
         peer_max_frame_size = h2_settings:get(max_frame_size, PeerSettings),
@@ -3029,7 +3051,7 @@ do_connection_info(#state{socket = Socket, transport = ssl}) ->
 handle_common(info, {'EXIT', Owner, Reason}, _StateName, #state{owner = Owner} = State) ->
     {stop, {shutdown, {owner_exit, Reason}}, State};
 handle_common(info, {'DOWN', Ref, process, _Pid, Reason}, _StateName,
-              #state{owner_monitor = Ref} = State) when Ref =/= undefined ->
+              #state{owner_monitor = Ref} = State) ->
     {stop, {shutdown, {owner_exit, Reason}}, State};
 handle_common(info, {tcp_error, Socket, Reason}, _StateName, #state{socket = Socket} = State) ->
     {stop, {shutdown, {tcp_error, Reason}}, State};
@@ -3496,15 +3518,10 @@ cancel_timer(Ref) ->
     after 0 -> ok
     end.
 
-%% Switch owner liveness tracking to NewOwner: demonitor the previous
-%% monitor (if any), install a fresh one. The initial owner is reached via
-%% start_link's bidirectional link, so owner_monitor is undefined until the
-%% first controlling_process call.
+%% Move owner liveness tracking to NewOwner: drop the monitor init/1 or an
+%% earlier hand-off took, and monitor the new owner.
 swap_owner_monitor(NewOwner, #state{owner_monitor = OldRef} = State) ->
-    case OldRef of
-        undefined -> ok;
-        _ -> _ = erlang:demonitor(OldRef, [flush]), ok
-    end,
+    _ = erlang:demonitor(OldRef, [flush]),
     NewRef = erlang:monitor(process, NewOwner),
     State#state{owner = NewOwner, owner_monitor = NewRef}.
 

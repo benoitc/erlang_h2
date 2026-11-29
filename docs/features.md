@@ -100,6 +100,8 @@ See the README for usage snippets and `src/h2.erl` for full edoc.
 {h2, Conn, stream_available}            %% with notify_stream_available => true
 ```
 
+A client connection is not linked to its owner: it monitors the owner and reports every close, the server's included, with `{closed, Reason}`, never with an exit signal (see [Architecture](architecture.md)).
+
 All per-stream events (`response`, `informational`, `data`, `trailers`, `stream_reset`) are routed to the process registered via `h2:set_stream_handler/3,4` (or set at creation with `#{handler => Pid}`) if one is set; otherwise they fall back to the connection owner. Events that arrive before a handler registers are buffered and replayed in arrival order, never dropped. The connection-wide `goaway` and `closed` events are delivered to the owner and, additionally, to each stream handler so a per-stream process learns the connection is going away.
 
 `peer_settings` is sent only with the `notify_peer_settings => true` connect option, after each peer SETTINGS frame is applied and acknowledged (the first one included). On the server, a handler module may export `handle_peer_settings(Conn, Settings)` to receive the same map.
