@@ -180,11 +180,12 @@
     socket :: gen_tcp:socket() | ssl:sslsocket(),
     transport :: gen_tcp | ssl,
     owner :: pid(),
-    %% Monitor on the current owner, installed by controlling_process/2.
-    %% The initial owner is reached via the start_link bidirectional link;
-    %% subsequent owners are tracked via monitor so a dead owner is
-    %% detected even when no link exists.
-    owner_monitor = undefined :: undefined | reference(),
+    %% Monitor on the current owner, taken in init/1 and moved by
+    %% controlling_process/2. A connection from start/4 has no link, so this
+    %% is how it learns that its owner died. When the owner is also the
+    %% start_link parent, the parent's exit arrives first and gen_statem
+    %% stops on it.
+    owner_monitor :: reference(),
     buffer = <<>> :: binary(),
 
     %% The most body bytes one stream may receive (`max_body_size`), or
@@ -605,6 +606,9 @@ init({Mode, Socket, Owner, Opts}) ->
         socket = Socket,
         transport = Transport,
         owner = Owner,
+        %% An owner that is already dead gives an immediate 'DOWN', so the
+        %% connection cannot outlive it.
+        owner_monitor = erlang:monitor(process, Owner),
         local_settings = LocalSettings,
         peer_settings = PeerSettings,
         peer_max_frame_size = h2_settings:get(max_frame_size, PeerSettings),
@@ -3047,7 +3051,7 @@ do_connection_info(#state{socket = Socket, transport = ssl}) ->
 handle_common(info, {'EXIT', Owner, Reason}, _StateName, #state{owner = Owner} = State) ->
     {stop, {shutdown, {owner_exit, Reason}}, State};
 handle_common(info, {'DOWN', Ref, process, _Pid, Reason}, _StateName,
-              #state{owner_monitor = Ref} = State) when Ref =/= undefined ->
+              #state{owner_monitor = Ref} = State) ->
     {stop, {shutdown, {owner_exit, Reason}}, State};
 handle_common(info, {tcp_error, Socket, Reason}, _StateName, #state{socket = Socket} = State) ->
     {stop, {shutdown, {tcp_error, Reason}}, State};
@@ -3514,15 +3518,10 @@ cancel_timer(Ref) ->
     after 0 -> ok
     end.
 
-%% Switch owner liveness tracking to NewOwner: demonitor the previous
-%% monitor (if any), install a fresh one. The initial owner is reached via
-%% start_link's bidirectional link, so owner_monitor is undefined until the
-%% first controlling_process call.
+%% Move owner liveness tracking to NewOwner: drop the monitor init/1 or an
+%% earlier hand-off took, and monitor the new owner.
 swap_owner_monitor(NewOwner, #state{owner_monitor = OldRef} = State) ->
-    case OldRef of
-        undefined -> ok;
-        _ -> _ = erlang:demonitor(OldRef, [flush]), ok
-    end,
+    _ = erlang:demonitor(OldRef, [flush]),
     NewRef = erlang:monitor(process, NewOwner),
     State#state{owner = NewOwner, owner_monitor = NewRef}.
 
