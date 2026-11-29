@@ -25,7 +25,7 @@
 -behaviour(gen_statem).
 
 %% API
--export([start/4, start_link/3, start_link/4]).
+-export([start/4, start_link/3, start_link/4, check_opts/1]).
 -export([activate/1]).
 -export([wait_connected/1, wait_connected/2]).
 -export([send_request/4, send_request/5, send_request_headers/3, send_request_headers/4,
@@ -324,12 +324,24 @@ start_link(Mode, Socket, Owner, Opts) ->
         Error -> Error
     end.
 
-%% Validated before the start rather than in init/1: a {stop, _} from
-%% init/1 would log a crash report for what is a caller error.
+%% @doc Check the connection options a caller can get wrong:
+%% `connection_window_size', `max_body_size' and `goaway_timeout'. start/4
+%% and start_link/4 call it, so do the h2 calls that would otherwise open or
+%% take a socket first. Checked before the start rather than in init/1: a
+%% failing init/1 logs a crash report for what is a caller error.
+-spec check_opts(map()) -> ok | {error, term()}.
 check_opts(Opts) ->
     case maps:get(connection_window_size, Opts, ?DEFAULT_INITIAL_WINDOW_SIZE) of
         V when is_integer(V), V >= ?DEFAULT_INITIAL_WINDOW_SIZE, V =< ?MAX_WINDOW_SIZE ->
-            ok;
+            %% The validators init/1 uses, so each option has one definition
+            %% of a valid value and keeps its error.
+            try
+                _ = max_body_size(Opts),
+                _ = goaway_timeout(maps:get(goaway_timeout, Opts, ?GOAWAY_TIMEOUT_MS)),
+                ok
+            catch
+                error:{badarg, _} = Reason -> {error, Reason}
+            end;
         V ->
             {error, {invalid_option, {connection_window_size, V}}}
     end.
