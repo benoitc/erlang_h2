@@ -15,7 +15,12 @@ table, the frame order on the wire) has a single writer and needs no locks.
 Everything else talks to that process:
 
 - The **owner** is the process that started the connection. It receives
-  `{h2, Conn, Event}` messages.
+  `{h2, Conn, Event}` messages. A client connection is not linked to its
+  owner: it monitors the owner, stops when the owner exits, and tells it of
+  every close with `{closed, Reason}`. So an owner learns that the server
+  closed the connection from that message, never from an exit signal.
+  `h2:controlling_process/2` moves the monitor to the new owner. A server
+  connection stays linked to its owner loop.
 - A **stream handler** is a process registered for one stream with
   `h2:set_stream_handler/3,4` or `#{handler => Pid}`. It receives that
   stream's events instead of the owner.

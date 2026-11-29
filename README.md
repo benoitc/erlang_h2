@@ -51,6 +51,8 @@ Messages delivered to the owner process:
 | `{h2, Conn, {goaway, LastStreamId, ErrorCode}}` | peer is shutting down |
 | `{h2, Conn, {closed, Reason}}` | connection closed |
 
+A client connection is not linked to its owner: it monitors the owner and reports every close, the server's included, with `{closed, Reason}`, never with an exit signal (see [Architecture](docs/architecture.md)).
+
 By default these go to the connection owner. Register a per-stream handler (see [Bidirectional streaming](#bidirectional-streaming-grpc)) to route a single stream's events to a dedicated process instead, so many concurrent calls can be driven independently over one connection.
 
 Options to `h2:connect/3`:

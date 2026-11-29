@@ -2,6 +2,27 @@
 
 All notable changes to `h2` are documented here. This project follows [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Fixed
+
+- A server closing a client connection killed the process that had opened
+  it, unless that process trapped exits, even when it already had its
+  response. Any close by the server did it, with or without a GOAWAY first.
+  A close during the connection setup killed the caller instead of making
+  `h2:connect` return an error. A process that trapped exits got an exit
+  message on top of the `{closed, Reason}` event, and after
+  `h2:controlling_process/2` the process that had opened the connection
+  could still die with it, or stop it by exiting. A client connection is no
+  longer linked to the process that opens it: it watches its owner, stops
+  when the owner exits, and reports every close with `{closed, Reason}`.
+
+### Changed
+
+- If your code relied on dying together with its client connection, it no
+  longer does: watch for the `{closed, Reason}` event, or monitor the
+  connection. Server connections are not affected.
+
 ## [0.18.3] - 2026-11-19
 
 ### Changed

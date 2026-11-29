@@ -86,6 +86,7 @@ Section names are the banner comments in `src/h2_connection.erl`.
 | Public calls, options, their types | `src/h2.erl` | `h2_compliance_SUITE` (api_parity group) |
 | Listening, accepting, serving a socket you accepted | `src/h2.erl`, `src/h2_listener.erl` | `h2_listener_*_tests`, `h2_serve_socket_tests` |
 | Connection start, preface, SETTINGS exchange | `h2_connection`: the state sections, Settings Handling | `h2_settings_flood_tests`, `h2_peer_settings_notify_tests`, `h2_ext_settings_tests` |
+| How a client connection is tied to its owner (monitor, hand-off, owner exit) | `start_connection/3` in `src/h2.erl`; `init/1`, `swap_owner_monitor/2`, `handle_common/4` in `h2_connection` | `h2_client_owner_tests` |
 | Whether a header list is well formed (pseudo-headers, field syntax, Content-Length, trailers) | `src/h2_headers.erl` | in-module tests, `h2_compliance_SUITE`, `h2_interop_SUITE` |
 | What a request, response or trailers do to a stream; tunnels | `h2_connection`: Headers Handling | `h2_compliance_SUITE`, `h2_no_content_tests`, `h2_reset_notify_tests` |
 | Receiving DATA, body length, receive windows | `h2_connection`: Data Frame Handling | `h2_conn_window_tests`, `h2_max_body_size_tests` |
