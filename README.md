@@ -385,7 +385,7 @@ ok = h2:consume(Conn, Sid, N).
                                      connection_window_size => 32 * 1024 * 1024}).
 ```
 
-An invalid value makes `h2_connection:start_link/3,4` return `{error, {invalid_option, {connection_window_size, V}}}`.
+An invalid value makes `h2:connect/3` return `{error, {invalid_option, {connection_window_size, V}}}`.
 
 **Send backpressure.** `h2:send_data/4` buffers when the peer's window is shut and returns `{error, send_buffer_full}` once the per-stream cap is reached (non-blocking; back off and retry). For a blocking send, `h2:send_data/5` with `#{block => Timeout}` waits until the window accepts the data, returning `ok` or `{error, timeout}`:
 
