@@ -25,7 +25,7 @@
 -behaviour(gen_statem).
 
 %% API
--export([start_link/3, start_link/4]).
+-export([start/4, start_link/3, start_link/4]).
 -export([activate/1]).
 -export([wait_connected/1, wait_connected/2]).
 -export([send_request/4, send_request/5, send_request_headers/3, send_request_headers/4,
@@ -298,6 +298,18 @@
 %% API Functions
 %% ============================================================================
 
+%% @doc Start a connection as start_link/4 does, without the link. The
+%% connection monitors `Owner' and stops with `{shutdown, {owner_exit,
+%% Reason}}' when it exits. It tells the owner of every close with
+%% `{h2, Conn, {closed, Reason}}', so its exit never reaches the owner as a
+%% signal. Hand `Socket' to the returned process, then call activate/1.
+-spec start(client | server, gen_tcp:socket() | ssl:sslsocket(), pid(), map()) -> {ok, pid()} | {error, term()}.
+start(Mode, Socket, Owner, Opts) ->
+    case check_opts(Opts) of
+        ok -> gen_statem:start(?MODULE, {Mode, Socket, Owner, Opts}, []);
+        Error -> Error
+    end.
+
 %% @doc Start a connection as a client.
 -spec start_link(client, gen_tcp:socket() | ssl:sslsocket(), map()) -> {ok, pid()} | {error, term()}.
 start_link(client, Socket, Opts) ->
@@ -306,11 +318,17 @@ start_link(client, Socket, Opts) ->
 %% @doc Start a connection with explicit owner.
 -spec start_link(client | server, gen_tcp:socket() | ssl:sslsocket(), pid(), map()) -> {ok, pid()} | {error, term()}.
 start_link(Mode, Socket, Owner, Opts) ->
-    %% Validated here rather than in init/1: a {stop, _} from init/1 would
-    %% log a crash report for what is a caller error.
+    case check_opts(Opts) of
+        ok -> gen_statem:start_link(?MODULE, {Mode, Socket, Owner, Opts}, []);
+        Error -> Error
+    end.
+
+%% Validated before the start rather than in init/1: a {stop, _} from
+%% init/1 would log a crash report for what is a caller error.
+check_opts(Opts) ->
     case maps:get(connection_window_size, Opts, ?DEFAULT_INITIAL_WINDOW_SIZE) of
         V when is_integer(V), V >= ?DEFAULT_INITIAL_WINDOW_SIZE, V =< ?MAX_WINDOW_SIZE ->
-            gen_statem:start_link(?MODULE, {Mode, Socket, Owner, Opts}, []);
+            ok;
         V ->
             {error, {invalid_option, {connection_window_size, V}}}
     end.
