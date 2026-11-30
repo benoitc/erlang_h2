@@ -607,10 +607,11 @@ server_port({_, _, Port}) -> Port.
 %% TLS connection yourself, complete the handshake, resolve ALPN, and hand the
 %% `h2' connections here while dispatching `http/1.1' to your own stack. One
 %% port, one certificate, one acceptor pool, both protocols. `Opts' is the same
-%% `server_opts()' map `start_server/2' takes; only `handler', `settings' and
-%% `enable_connect_protocol' are read (the listener keys are the caller's
-%% business), and the connection options are derived through the same code the
-%% built-in acceptor uses.
+%% `server_opts()' map `start_server/2' takes. It reads `handler' and the
+%% connection options (`settings', `enable_connect_protocol',
+%% `connection_window_size', `notify_peer_settings', `max_body_size',
+%% `goaway_timeout'), derived through the same code the built-in acceptor
+%% uses; the listener keys are the caller's business.
 %%
 %% ```
 %% {ok, Sock}   = ssl:transport_accept(Listen),

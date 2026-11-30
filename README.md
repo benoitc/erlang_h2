@@ -449,7 +449,7 @@ init(Ref, _Transport, Opts) ->
     receive {'DOWN', MRef, process, Conn, _} -> ok end.
 ```
 
-`Opts` is the same map `h2:start_server/2` takes — `serve_socket/2` reads `handler`, `settings`, and `enable_connect_protocol` from it.
+`Opts` is the same map `h2:start_server/2` takes. `serve_socket/2` reads `handler` and the connection options from it (`settings`, `enable_connect_protocol`, `connection_window_size`, `notify_peer_settings`, `max_body_size`, `goaway_timeout`); the listener keys are ignored.
 
 Wire it up:
 
