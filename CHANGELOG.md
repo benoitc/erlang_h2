@@ -2,6 +2,18 @@
 
 All notable changes to `h2` are documented here. This project follows [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Fixed
+
+- A server started with an invalid `connection_window_size`,
+  `max_body_size` or `goaway_timeout` started without complaint, then
+  dropped every connection it accepted. `h2:serve_socket/2` took the socket
+  and closed it the same way. Both now return an error at once, and the
+  socket stays yours. `h2:connect` with such a value no longer reaches the
+  server first and leaves the socket open: it returns the error before it
+  connects.
+
 ## [0.19.0] - 2026-11-30
 
 ### Fixed

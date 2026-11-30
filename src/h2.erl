@@ -218,12 +218,14 @@ connect(Host, Port, Opts) when is_binary(Host) ->
 connect(Host, Port, Opts) ->
     Transport = maps:get(transport, Opts, ssl),
     Timeout = maps:get(timeout, Opts, ?DEFAULT_TIMEOUT_MS),
-
-    case Transport of
-        ssl ->
+    %% A bad option is the caller's error: report it before dialing.
+    case h2_connection:check_opts(Opts) of
+        ok when Transport =:= ssl ->
             connect_ssl(Host, Port, Opts, Timeout);
-        tcp ->
-            connect_tcp(Host, Port, Opts, Timeout)
+        ok when Transport =:= tcp ->
+            connect_tcp(Host, Port, Opts, Timeout);
+        {error, _} = Error ->
+            Error
     end.
 
 connect_ssl(Host, Port, Opts, Timeout) ->
@@ -283,13 +285,13 @@ start_connection(Mode, Socket, Opts) ->
     %% Not linked: the connection monitors us and reports every close with
     %% `{closed, Reason}', so a server closing it does not kill the caller.
     %% Without the link, each failure below must stop the connection.
+    Transport = case is_ssl_socket(Socket) of
+        true -> ssl;
+        false -> gen_tcp
+    end,
     case h2_connection:start(Mode, Socket, self(), ConnOpts) of
         {ok, Pid} ->
             %% Transfer socket ownership to connection process
-            Transport = case is_ssl_socket(Socket) of
-                true -> ssl;
-                false -> gen_tcp
-            end,
             TransferResult = case Transport of
                 ssl -> ssl:controlling_process(Socket, Pid);
                 gen_tcp -> gen_tcp:controlling_process(Socket, Pid)
@@ -309,6 +311,7 @@ start_connection(Mode, Socket, Opts) ->
                     {error, {controlling_process_failed, TransferReason}}
             end;
         {error, Reason} ->
+            ignore_errors(fun() -> close_socket(Transport, Socket) end),
             {error, Reason}
     end.
 
@@ -449,9 +452,12 @@ start_server(Name, Port, Opts) when is_atom(Name) ->
     {ok, server_ref()} | {error, term()}.
 start_server(Port, Opts) ->
     Transport = maps:get(transport, Opts, ssl),
-    case Transport of
-        ssl -> start_server_ssl(Port, Opts);
-        tcp -> start_server_tcp(Port, Opts)
+    %% Checked here, not when a connection starts: a bad option would let the
+    %% server listen and then drop every connection it accepts.
+    case h2_connection:check_opts(Opts) of
+        ok when Transport =:= ssl -> start_server_ssl(Port, Opts);
+        ok when Transport =:= tcp -> start_server_tcp(Port, Opts);
+        {error, _} = Error -> Error
     end.
 
 start_server_ssl(Port, Opts) ->
@@ -647,8 +653,12 @@ server_port({_, _, Port}) -> Port.
 -spec serve_socket(ssl:sslsocket() | gen_tcp:socket(), server_opts()) ->
     {ok, pid()} | {error, term()}.
 serve_socket(Socket, Opts) ->
-    case maps:find(handler, Opts) of
-        {ok, Handler} ->
+    %% A bad option is refused before the socket is touched, so it stays the
+    %% caller's, as for any other error.
+    case {h2_connection:check_opts(Opts), maps:find(handler, Opts)} of
+        {{error, _} = Error, _} ->
+            Error;
+        {ok, {ok, Handler}} ->
             Transport = case is_ssl_socket(Socket) of
                 true -> ssl;
                 false -> gen_tcp
@@ -677,7 +687,7 @@ serve_socket(Socket, Opts) ->
                     Pid ! {socket_transfer_failed, TransferReason},
                     {error, {controlling_process_failed, TransferReason}}
             end;
-        error ->
+        {ok, error} ->
             {error, {missing_required_option, [handler]}}
     end.
 

@@ -385,7 +385,7 @@ ok = h2:consume(Conn, Sid, N).
                                      connection_window_size => 32 * 1024 * 1024}).
 ```
 
-An invalid value makes `h2:connect/3` return `{error, {invalid_option, {connection_window_size, V}}}`.
+An invalid value makes `h2:connect/3`, `h2:start_server/2,3` and `h2:serve_socket/2` return `{error, {invalid_option, {connection_window_size, V}}}` before any socket is opened or taken. An invalid `max_body_size` or `goaway_timeout` is refused the same way, with `{error, {badarg, {Option, V}}}`.
 
 **Send backpressure.** `h2:send_data/4` buffers when the peer's window is shut and returns `{error, send_buffer_full}` once the per-stream cap is reached (non-blocking; back off and retry). For a blocking send, `h2:send_data/5` with `#{block => Timeout}` waits until the window accepts the data, returning `ok` or `{error, timeout}`:
 
