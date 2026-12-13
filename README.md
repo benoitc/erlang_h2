@@ -317,7 +317,11 @@ end.
 ```
 
 The map always has `transport => tcp | ssl`; TLS connections add
-`tls_version`, `alpn` and, when the client sent one, `sni_hostname`.
+`tls_version`, `alpn` and, on a server, `sni_hostname` when the client sent
+one. You can pass the connection or a socket. A connection reads the values
+once, when it starts, and returns `{error, closed}` once it is gone. The keys
+and answers are those of `h1:connection_info/1`, so you can treat HTTP/1.1 and
+HTTP/2 connections alike.
 
 ### Use the SETTINGS in effect when you send HEADERS
 
@@ -427,7 +431,8 @@ the connection:
 
 `h2:peercert/1` returns the DER certificate, or `{error, no_peercert}` when
 the client sent none or the connection is cleartext. On a client connection it
-returns the server's certificate.
+returns the server's certificate. It also takes a socket, and returns
+`{error, closed}` once the connection is gone, as `h1:peercert/1` does.
 
 ## Using with Ranch
 

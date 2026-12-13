@@ -36,6 +36,7 @@
 -export([cancel_stream/2, cancel_stream/3]).
 -export([send_goaway/1, send_goaway/2, close/1]).
 -export([get_settings/1, get_peer_settings/1, peername/1, peercert/1, connection_info/1]).
+-export([sock_peercert/1, sock_connection_info/1]).
 -export([controlling_process/2]).
 -export([verify_stream_counts/1]).
 
@@ -292,7 +293,12 @@
     settings_flood = {0, 0} :: {integer(), non_neg_integer()},
     %% {BucketSec, Count} of RST_STREAM frames we sent for peer protocol
     %% errors this second. MadeYouReset (CVE-2025-8671) budget.
-    sent_rst_flood = {0, 0} :: {integer(), non_neg_integer()}
+    sent_rst_flood = {0, 0} :: {integer(), non_neg_integer()},
+
+    %% Read once in init/1, after the TLS handshake, and answered from here in
+    %% every state, `closing' included.
+    peercert = {error, closed} :: {ok, binary()} | {error, term()},
+    conn_info = {error, closed} :: {ok, map()} | {error, term()}
 }).
 
 %% ============================================================================
@@ -548,18 +554,30 @@ get_peer_settings(Conn) ->
 peername(Conn) ->
     gen_statem:call(Conn, peername).
 
-%% @doc Return the peer's TLS certificate (DER). `{error, no_peercert}' when
-%% the peer sent none or the connection is not TLS.
+%% @doc Return the peer's TLS certificate (DER), read when the connection
+%% started. `{error, no_peercert}' when the peer sent none or the connection
+%% is not TLS, `{error, closed}' when the connection is gone.
 -spec peercert(pid()) -> {ok, binary()} | {error, term()}.
 peercert(Conn) ->
-    gen_statem:call(Conn, peercert).
+    call_or_closed(Conn, peercert).
 
 %% @doc Return the connection's transport and, over TLS, the negotiated
-%% version, ALPN protocol and SNI host name. Read inside the connection process
-%% so the socket never leaves it.
+%% version, ALPN protocol and SNI host name, read when the connection started.
+%% `{error, closed}' when the connection is gone.
 -spec connection_info(pid()) -> {ok, map()} | {error, term()}.
 connection_info(Conn) ->
-    gen_statem:call(Conn, connection_info).
+    call_or_closed(Conn, connection_info).
+
+%% A connection that is gone, or stops during the call, answers
+%% `{error, closed}' instead of making the caller exit, as h1 does.
+call_or_closed(Conn, Request) ->
+    try gen_statem:call(Conn, Request)
+    catch exit:{Reason, _} when Reason =:= noproc; Reason =:= normal;
+                                Reason =:= shutdown ->
+              {error, closed};
+          exit:{{shutdown, _}, _} ->
+              {error, closed}
+    end.
 
 %% @doc Transfer ownership of the connection.
 -spec controlling_process(pid(), pid()) -> ok | {error, term()}.
@@ -640,7 +658,11 @@ init({Mode, Socket, Owner, Opts}) ->
         goaway_timeout = goaway_timeout(maps:get(goaway_timeout, Opts,
                                                  ?GOAWAY_TIMEOUT_MS)),
         notify_stream_available = Mode =:= client andalso
-            maps:get(notify_stream_available, Opts, false) =:= true
+            maps:get(notify_stream_available, Opts, false) =:= true,
+        %% Every caller starts us after the TLS handshake, so the values are
+        %% final. The ssl calls work before the socket is handed to us.
+        peercert = sock_peercert(Socket),
+        conn_info = sock_connection_info(Socket)
     },
 
     %% Note: Socket is NOT set to active here - it will be activated
@@ -986,6 +1008,10 @@ closing(info, {tcp, _Socket, _Data}, State) ->
 closing(info, {ssl, _Socket, _Data}, State) ->
     {keep_state, State};
 
+closing({call, From}, peercert, #state{peercert = Cert}) ->
+    {keep_state_and_data, [{reply, From, Cert}]};
+closing({call, From}, connection_info, #state{conn_info = Info}) ->
+    {keep_state_and_data, [{reply, From, Info}]};
 closing({call, From}, _, State) ->
     {keep_state, State, [{reply, From, {error, closing}}]};
 
@@ -2931,9 +2957,9 @@ handle_call_early(From, Request, StateName, #state{waiters = Waiters} = State) -
         peername ->
             {keep_state, State, [{reply, From, do_peername(State)}]};
         peercert ->
-            {keep_state, State, [{reply, From, do_peercert(State)}]};
+            {keep_state, State, [{reply, From, State#state.peercert}]};
         connection_info ->
-            {keep_state, State, [{reply, From, do_connection_info(State)}]};
+            {keep_state, State, [{reply, From, State#state.conn_info}]};
         {controlling_process, NewOwner} ->
             {keep_state, swap_owner_monitor(NewOwner, State),
              [{reply, From, ok}]};
@@ -3009,9 +3035,9 @@ handle_call_common(From, Request, _StateName, State) ->
         peername ->
             {keep_state, State, [{reply, From, do_peername(State)}]};
         peercert ->
-            {keep_state, State, [{reply, From, do_peercert(State)}]};
+            {keep_state, State, [{reply, From, State#state.peercert}]};
         connection_info ->
-            {keep_state, State, [{reply, From, do_connection_info(State)}]};
+            {keep_state, State, [{reply, From, State#state.conn_info}]};
         {controlling_process, NewOwner} ->
             {keep_state, swap_owner_monitor(NewOwner, State),
              [{reply, From, ok}]};
@@ -3026,20 +3052,27 @@ do_peername(#state{socket = Socket, transport = gen_tcp}) ->
 do_peername(#state{socket = Socket, transport = ssl}) ->
     ssl:peername(Socket).
 
-do_peercert(#state{socket = undefined}) ->
-    {error, not_connected};
-do_peercert(#state{transport = gen_tcp}) ->
-    {error, no_peercert};
-do_peercert(#state{socket = Socket, transport = ssl}) ->
-    ssl:peercert(Socket).
+%% @doc The peer certificate of a socket, as `peercert/1' answers it.
+-spec sock_peercert(gen_tcp:socket() | ssl:sslsocket()) ->
+    {ok, binary()} | {error, term()}.
+sock_peercert(Socket) ->
+    case is_ssl_socket(Socket) of
+        true  -> ssl:peercert(Socket);
+        false -> {error, no_peercert}
+    end.
 
+%% @doc What a socket runs over, as `connection_info/1' answers it.
 %% draft-ietf-webtrans-http2 §7 makes WebTransport depend on the TLS version,
 %% so the application needs it without getting hold of the socket.
-do_connection_info(#state{socket = undefined}) ->
-    {error, not_connected};
-do_connection_info(#state{transport = gen_tcp}) ->
-    {ok, #{transport => tcp}};
-do_connection_info(#state{socket = Socket, transport = ssl}) ->
+-spec sock_connection_info(gen_tcp:socket() | ssl:sslsocket()) ->
+    {ok, map()} | {error, term()}.
+sock_connection_info(Socket) ->
+    case is_ssl_socket(Socket) of
+        true  -> ssl_connection_info(Socket);
+        false -> {ok, #{transport => tcp}}
+    end.
+
+ssl_connection_info(Socket) ->
     case ssl:connection_information(Socket, [protocol, sni_hostname]) of
         {ok, Items} ->
             Info0 = #{transport => ssl},

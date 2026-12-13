@@ -1092,23 +1092,38 @@ peername(Conn) ->
 %% Returns `{error, no_peercert}' when the peer sent no certificate or the
 %% connection is cleartext.
 %%
+%% `Conn' is a connection pid or a socket (`ssl' or `gen_tcp'), as for
+%% `h1:peercert/1'. A connection reads the certificate once, when it starts,
+%% so it still answers while it closes; once it is gone the call returns
+%% `{error, closed}'.
+%%
 %% ```
 %% case h2:peercert(Conn) of
 %%     {ok, Der}               -> public_key:pkix_decode_cert(Der, otp);
 %%     {error, no_peercert}    -> anonymous
 %% end.
 %% '''
--spec peercert(connection()) -> {ok, binary()} | {error, term()}.
-peercert(Conn) ->
-    h2_connection:peercert(Conn).
+-spec peercert(connection() | ssl:sslsocket() | gen_tcp:socket()) ->
+    {ok, binary()} | {error, term()}.
+peercert(Conn) when is_pid(Conn) ->
+    h2_connection:peercert(Conn);
+peercert(Socket) ->
+    h2_connection:sock_peercert(Socket).
 
 %% @doc Return what the connection runs over.
 %%
 %% `Info' always has `transport => tcp | ssl'. Over TLS it also has
 %% `tls_version' (for example `` 'tlsv1.3' ''), `alpn' when a protocol was
-%% negotiated, and `sni_hostname' when the client sent one. Use it to apply
-%% transport requirements such as draft-ietf-webtrans-http2 §7, which only
-%% allows WebTransport over TLS 1.3 on OTP.
+%% negotiated, and `sni_hostname' when the client sent one. Only a server
+%% connection has `sni_hostname'. Use it to apply transport requirements such
+%% as draft-ietf-webtrans-http2 §7, which only allows WebTransport over TLS 1.3
+%% on OTP, or to answer 421 when a request's host is not the SNI name.
+%%
+%% `Conn' is a connection pid or a socket (`ssl' or `gen_tcp'). The keys and
+%% the answers are those of `h1:connection_info/1', so you can treat both
+%% alike. A connection reads the values once, when it starts, so it still
+%% answers while it closes; once it is gone the call returns
+%% `{error, closed}'.
 %%
 %% ```
 %% case h2:connection_info(Conn) of
@@ -1116,13 +1131,15 @@ peercert(Conn) ->
 %%     {ok, _}                          -> reject
 %% end.
 %% '''
--spec connection_info(connection()) ->
+-spec connection_info(connection() | ssl:sslsocket() | gen_tcp:socket()) ->
     {ok, #{transport := tcp | ssl,
            tls_version => ssl:protocol_version(),
            alpn => binary(),
            sni_hostname => string()}} | {error, term()}.
-connection_info(Conn) ->
-    h2_connection:connection_info(Conn).
+connection_info(Conn) when is_pid(Conn) ->
+    h2_connection:connection_info(Conn);
+connection_info(Socket) ->
+    h2_connection:sock_connection_info(Socket).
 
 %% @doc Transfer connection ownership.
 -spec controlling_process(connection(), pid()) -> ok | {error, term()}.
