@@ -79,8 +79,8 @@ h2:respond/5            %% combined headers+body fast path (one call, one write)
 h2:get_settings/1
 h2:get_peer_settings/1
 h2:peername/1
-h2:peercert/1           %% peer TLS certificate (DER)
-h2:connection_info/1    %% transport, TLS version, ALPN, SNI
+h2:peercert/1           %% peer TLS certificate (DER); connection or socket
+h2:connection_info/1    %% transport, TLS version, ALPN, SNI; connection or socket
 ```
 
 See the README for usage snippets and `src/h2.erl` for full edoc.

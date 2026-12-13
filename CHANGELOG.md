@@ -2,6 +2,23 @@
 
 All notable changes to `h2` are documented here. This project follows [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Added
+
+- `h2:connection_info/1` and `h2:peercert/1` also take a socket, TLS or
+  plain TCP, and return `{error, closed}` once the connection is gone. They
+  now answer as their `h1` counterparts do, so a caller can treat HTTP/1.1
+  and HTTP/2 connections the same way, for example to answer 421 when a
+  request's host is not the TLS server name.
+
+### Changed
+
+- `h2:connection_info/1` and `h2:peercert/1` on a connection that had
+  stopped made the caller exit; they now return `{error, closed}`. While a
+  connection closed after an error they returned `{error, closing}`; they
+  now return the values, which are read once when the connection starts.
+
 ## [0.19.1] - 2026-11-30
 
 ### Fixed
