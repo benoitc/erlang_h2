@@ -1,6 +1,7 @@
 %% @doc h2:connect/3 never sends an IP literal as the TLS server name
 %% (RFC 6066 §3), keeps checking the certificate against the address, and
 %% keeps a server_name_indication the caller gives.
+%% It also checks that an IPv6 address connects over plain TCP.
 -module(h2_sni_tests).
 
 -ifdef(TEST).
@@ -19,7 +20,9 @@ sni_test_() ->
       {"server_name_indication in ssl_opts is kept",
        {timeout, 30, fun explicit_sni/0}},
       {"the certificate is still checked against the address",
-       {timeout, 30, fun hostname_check/0}}]}.
+       {timeout, 30, fun hostname_check/0}},
+      {"an IPv6 address connects over plain TCP",
+       {timeout, 30, fun ipv6_tcp/0}}]}.
 
 ipv4() ->
     ?assertNot(maps:is_key(sni_hostname, server_info("127.0.0.1", []))).
@@ -42,6 +45,34 @@ ipv6() ->
             after
                 Acceptor ! stop,
                 ssl:close(LSock)
+            end;
+        {error, Reason} ->
+            %% No IPv6 loopback on this host.
+            ?debugFmt("IPv6 case skipped: ~p", [Reason])
+    end.
+
+%% Not about SNI, but the same host handling: the address is passed on as a
+%% tuple, so an IPv6 address connects without TLS too.
+ipv6_tcp() ->
+    case gen_tcp:listen(0, [inet6, {ip, {0, 0, 0, 0, 0, 0, 0, 1}}, binary,
+                            {active, false}]) of
+        {ok, LSock} ->
+            {ok, Port} = inet:port(LSock),
+            Self = self(),
+            Acceptor = spawn(fun() ->
+                                     {ok, S} = gen_tcp:accept(LSock, 5000),
+                                     {ok, _} = h2:serve_socket(
+                                                 S, #{handler => handler(Self)}),
+                                     receive stop -> ok end
+                             end),
+            try
+                {ok, Client} = h2:connect("::1", Port, #{transport => tcp}),
+                {ok, Info} = h2:connection_info(server_conn(Client)),
+                ?assertEqual(#{transport => tcp}, Info),
+                _ = h2:close(Client)
+            after
+                Acceptor ! stop,
+                gen_tcp:close(LSock)
             end;
         {error, Reason} ->
             %% No IPv6 loopback on this host.

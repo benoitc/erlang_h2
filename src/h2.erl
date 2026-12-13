@@ -246,7 +246,7 @@ connect_ssl(Host, Port, Opts, Timeout) ->
     SSLOpts0 = maps:get(ssl_opts, Opts, []),
     SSLOpts = merge_opts(merge_opts(DefaultSSLOpts, TopLevel), SSLOpts0),
 
-    case ssl:connect(tls_host(Host), Port, SSLOpts, Timeout) of
+    case ssl:connect(connect_host(Host), Port, SSLOpts, Timeout) of
         {ok, Socket} ->
             %% Verify ALPN negotiated h2
             case ssl:negotiated_protocol(Socket) of
@@ -268,11 +268,14 @@ connect_ssl(Host, Port, Opts, Timeout) ->
             {error, Reason}
     end.
 
-%% RFC 6066 §3: an IP literal is not a server name. OTP sends the host string
-%% as SNI by default, IP or not; given the address as a tuple it sends none
-%% and still checks the certificate against that address. Turning SNI off
-%% with `disable' instead would turn off that check too.
-tls_host(Host) ->
+%% A host that is an IP address is passed on as a tuple. Over TLS, RFC 6066
+%% §3: an IP literal is not a server name. OTP sends the host string as SNI
+%% by default, IP or not; given the address as a tuple it sends none and
+%% still checks the certificate against that address. Turning SNI off with
+%% `disable' instead would turn off that check too. On both transports a
+%% tuple also lets an IPv6 address connect: as a string it is resolved as an
+%% IPv4 name and fails.
+connect_host(Host) ->
     case inet:parse_address(Host) of
         {ok, Addr} -> Addr;
         {error, _} -> Host
@@ -284,7 +287,7 @@ connect_tcp(Host, Port, Opts, Timeout) ->
         {mode, binary},
         {packet, raw}
     ],
-    case gen_tcp:connect(Host, Port, TCPOpts, Timeout) of
+    case gen_tcp:connect(connect_host(Host), Port, TCPOpts, Timeout) of
         {ok, Socket} ->
             start_connection(client, Socket, Opts);
         {error, Reason} ->
