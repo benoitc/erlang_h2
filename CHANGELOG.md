@@ -26,7 +26,8 @@ All notable changes to `h2` are documented here. This project follows [Semantic 
   connection or route it wrongly. No server name is sent for an address now,
   and the server certificate is still checked against it. Connecting over
   TLS to an IPv6 address failed; it now works. The `h2_client` script
-  follows the same rule.
+  follows the same rule, and now accepts an IPv6 address in brackets in its
+  URL, which it used to misread.
 
 ## [0.19.1] - 2026-11-30
 
