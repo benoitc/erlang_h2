@@ -14,7 +14,7 @@ The file is cut into sections by banner comments. In order:
 
 | Section | What is there |
 | --- | --- |
-| API Functions | The exported calls. Each is a thin `gen_statem:call` or cast. `init/1` reads the options. |
+| API Functions | The exported calls, mostly a thin `gen_statem:call` or cast. `connection_info/1` and `peercert/1` go through `call_or_closed/2`, so a connection that is gone answers `{error, closed}`. `init/1` reads the options, and the TLS values those two calls return through `sock_connection_info/1` and `sock_peercert/1`, which `h2` also calls when given a socket. |
 | State: preface, settings, connected, goaway_sent, goaway_received, closing | One function per connection state. They receive socket data, API calls and timers, and delegate. |
 | Data Handling | `handle_data/3` appends socket bytes to the buffer; `process_frames/2` decodes frames one at a time and enforces the reset budget. |
 | Frame Handling | `handle_frame/3`, one clause per frame type. |
