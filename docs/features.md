@@ -42,7 +42,9 @@
 
 - ALPN `h2` required on the client, advertised on the server.
 - TLS 1.2 and 1.3.
-- SNI carried automatically from the client hostname.
+- SNI carried automatically from the client hostname. A host given as an IP
+  address gets no server name (RFC 6066 §3), and the server certificate is
+  still checked against the address. IPv6 addresses connect over TLS and TCP.
 - Handshake runs in the per-connection process, so a stalled peer can't block
   an acceptor's accept queue.
 - Dual-stack listeners are the caller's to own: resolve ALPN yourself and pass
