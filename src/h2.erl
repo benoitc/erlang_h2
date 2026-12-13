@@ -211,6 +211,10 @@ connect(Host, Port) ->
 %% The connection is not linked to the caller, its owner: it monitors the
 %% owner, stops when the owner exits, and reports every close, the server's
 %% included, with `{h2, Conn, {closed, Reason}}'.
+%%
+%% Over TLS, a `Host' that is an IP address is sent as no server name (SNI),
+%% and the server certificate is checked against the address. A
+%% `server_name_indication' in `ssl_opts' still takes precedence.
 -spec connect(string() | binary(), inet:port_number(), connect_opts()) ->
     {ok, connection()} | {error, term()}.
 connect(Host, Port, Opts) when is_binary(Host) ->
@@ -242,7 +246,7 @@ connect_ssl(Host, Port, Opts, Timeout) ->
     SSLOpts0 = maps:get(ssl_opts, Opts, []),
     SSLOpts = merge_opts(merge_opts(DefaultSSLOpts, TopLevel), SSLOpts0),
 
-    case ssl:connect(Host, Port, SSLOpts, Timeout) of
+    case ssl:connect(tls_host(Host), Port, SSLOpts, Timeout) of
         {ok, Socket} ->
             %% Verify ALPN negotiated h2
             case ssl:negotiated_protocol(Socket) of
@@ -262,6 +266,16 @@ connect_ssl(Host, Port, Opts, Timeout) ->
             end;
         {error, Reason} ->
             {error, Reason}
+    end.
+
+%% RFC 6066 §3: an IP literal is not a server name. OTP sends the host string
+%% as SNI by default, IP or not; given the address as a tuple it sends none
+%% and still checks the certificate against that address. Turning SNI off
+%% with `disable' instead would turn off that check too.
+tls_host(Host) ->
+    case inet:parse_address(Host) of
+        {ok, Addr} -> Addr;
+        {error, _} -> Host
     end.
 
 connect_tcp(Host, Port, Opts, Timeout) ->

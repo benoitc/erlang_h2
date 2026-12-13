@@ -295,11 +295,9 @@ build_ssl_opts(Opts) ->
         error -> []
     end,
 
-    %% Server name indication
-    Host = maps:get(host, Opts),
-    SNIOpts = [{server_name_indication, Host}],
-
-    BaseOpts ++ CertOpts ++ KeyOpts ++ CAOpts ++ SNIOpts.
+    %% No server_name_indication: h2:connect/3 sends the host name as SNI,
+    %% and none for an IP address (RFC 6066 §3).
+    BaseOpts ++ CertOpts ++ KeyOpts ++ CAOpts.
 
 -spec receive_response(pid(), non_neg_integer(), map()) -> no_return().
 receive_response(Conn, StreamId, Opts) ->
@@ -401,6 +399,11 @@ parse_url_test_() ->
         ?_assertMatch({ok, #{host := "localhost", port := 443, path := "/"}},
                       parse_url("localhost"))
     ].
+
+%% SNI is left to h2:connect/3, which sends none for an IP address.
+build_ssl_opts_no_sni_test() ->
+    Opts = build_ssl_opts(#{host => "127.0.0.1", insecure => true}),
+    ?assertNot(proplists:is_defined(server_name_indication, Opts)).
 
 parse_args_test_() ->
     [
