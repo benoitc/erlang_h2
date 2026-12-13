@@ -155,11 +155,11 @@ parse_url_parts(Rest, Scheme) ->
     end,
 
     %% Split host:port
-    {Host, Port} = case string:split(HostPort, ":") of
-        [H] ->
+    {Host, Port} = case split_host_port(HostPort) of
+        {H, none} ->
             DefaultPort = case Scheme of https -> 443; http -> 80 end,
             {H, DefaultPort};
-        [H, PortStr] ->
+        {H, PortStr} ->
             try list_to_integer(PortStr) of
                 N when is_integer(N) -> {H, N}
             catch _:_ -> {H, 443}
@@ -243,7 +243,7 @@ run_client(Opts) ->
             %% Add host header if not present
             Headers1 = case proplists:is_defined(<<"host">>, Headers) of
                 true -> Headers;
-                false -> [{<<"host">>, list_to_binary(Host)} | Headers]
+                false -> [{<<"host">>, host_header(Host)} | Headers]
             end,
 
             %% Send request
@@ -295,11 +295,31 @@ build_ssl_opts(Opts) ->
         error -> []
     end,
 
-    %% Server name indication
-    Host = maps:get(host, Opts),
-    SNIOpts = [{server_name_indication, Host}],
+    %% No server_name_indication: h2:connect/3 sends the host name as SNI,
+    %% and none for an IP address (RFC 6066 §3).
+    BaseOpts ++ CertOpts ++ KeyOpts ++ CAOpts.
 
-    BaseOpts ++ CertOpts ++ KeyOpts ++ CAOpts ++ SNIOpts.
+%% An IPv6 address is written in brackets in a URL (RFC 3986 §3.2.2): split
+%% the port after the closing bracket, and return the address without them.
+split_host_port("[" ++ Rest) ->
+    case string:split(Rest, "]") of
+        [H, ""] -> {H, none};
+        [H, ":" ++ PortStr] -> {H, PortStr};
+        _ -> {Rest, none}
+    end;
+split_host_port(HostPort) ->
+    case string:split(HostPort, ":") of
+        [H] -> {H, none};
+        [H, PortStr] -> {H, PortStr}
+    end.
+
+%% The default host header, which becomes :authority: an IPv6 address goes
+%% back in brackets (RFC 3986 §3.2.2).
+host_header(Host) ->
+    case inet:parse_ipv6strict_address(Host) of
+        {ok, _} -> list_to_binary(["[", Host, "]"]);
+        {error, _} -> list_to_binary(Host)
+    end.
 
 -spec receive_response(pid(), non_neg_integer(), map()) -> no_return().
 receive_response(Conn, StreamId, Opts) ->
@@ -399,8 +419,22 @@ parse_url_test_() ->
         ?_assertMatch({ok, #{host := "example.com", port := 8443, path := "/api"}},
                       parse_url("https://example.com:8443/api")),
         ?_assertMatch({ok, #{host := "localhost", port := 443, path := "/"}},
-                      parse_url("localhost"))
+                      parse_url("localhost")),
+        ?_assertMatch({ok, #{host := "::1", port := 8443, path := "/api"}},
+                      parse_url("https://[::1]:8443/api")),
+        ?_assertMatch({ok, #{host := "::1", port := 443, path := "/"}},
+                      parse_url("https://[::1]/"))
     ].
+
+host_header_test_() ->
+    [?_assertEqual(<<"[::1]">>, host_header("::1")),
+     ?_assertEqual(<<"127.0.0.1">>, host_header("127.0.0.1")),
+     ?_assertEqual(<<"example.com">>, host_header("example.com"))].
+
+%% SNI is left to h2:connect/3, which sends none for an IP address.
+build_ssl_opts_no_sni_test() ->
+    Opts = build_ssl_opts(#{host => "127.0.0.1", insecure => true}),
+    ?assertNot(proplists:is_defined(server_name_indication, Opts)).
 
 parse_args_test_() ->
     [

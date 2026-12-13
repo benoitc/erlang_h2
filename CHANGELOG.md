@@ -19,6 +19,16 @@ All notable changes to `h2` are documented here. This project follows [Semantic 
   connection closed after an error they returned `{error, closing}`; they
   now return the values, which are read once when the connection starts.
 
+### Fixed
+
+- Connecting over TLS to an IP address sent that address as the server name
+  (SNI), which TLS does not allow; a strict server or proxy could refuse the
+  connection or route it wrongly. No server name is sent for an address now,
+  and the server certificate is still checked against it. Connecting to an
+  IPv6 address failed, over TLS or plain TCP; it now works. The `h2_client`
+  script follows the same rule, and now accepts an IPv6 address in brackets
+  in its URL, which it used to misread.
+
 ## [0.19.1] - 2026-11-30
 
 ### Fixed
