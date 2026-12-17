@@ -14,6 +14,15 @@ All notable changes to `h2` are documented here. This project follows [Semantic 
   The encoder now emits the required dynamic table size update instructions at
   the beginning of the next header block, including both the smallest and final
   sizes when multiple changes occur before the next block.
+- A server that refused a request before reading its body and reset the
+  stream, for example with `h2:cancel/3`, answered every DATA frame the
+  client already had on the way with another RST_STREAM. When more than 100
+  arrived in a second, the server closed the whole connection with
+  ENHANCE_YOUR_CALM, and a client received the same way dropped it too. Such
+  frames are now discarded, still counted against the connection's flow
+  control window. Frames beyond what the stream window allowed, and frames on
+  a stream the peer reset, are still answered with a reset, so a peer that
+  floods is still dropped.
 
 ## [0.21.0] - 2026-12-29
 

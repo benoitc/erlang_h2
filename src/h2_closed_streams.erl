@@ -17,10 +17,14 @@
 %% Past both, `reason/2' answers `unknown' and the connection falls back to
 %% the stream id ranges it has used.
 %%
+%% A stream that this endpoint reset also remembers how many bytes of DATA the
+%% peer may still have in flight (see `discard/3'), in the second layer, so
+%% that it outlives the stream's full record.
+%%
 %% Internal: used by `h2_connection' only.
 -module(h2_closed_streams).
 
--export([new/0, add/3, reason/2, no_content/2]).
+-export([new/0, add/3, reason/2, no_content/2, discard/3]).
 
 -export_type([t/0, reason/0]).
 
@@ -39,7 +43,11 @@
 
 %% `no_content': closed by END_STREAM after a response with no content was
 %% sent. It reads as `end_stream' through `reason/2'.
--type reason() :: end_stream | no_content | rst.
+%%
+%% `rst': the peer reset the stream. `{rst_sent, Allowance}': this endpoint
+%% did; the peer may still have up to Allowance bytes of DATA on the way. Both
+%% read as `rst' through `reason/2'.
+-type reason() :: end_stream | no_content | rst | {rst_sent, non_neg_integer()}.
 -opaque t() :: #closed{}.
 
 -spec new() -> t().
@@ -64,14 +72,34 @@ add(StreamId, Reason, #closed{records = Q, records_count = N,
 -spec reason(non_neg_integer(), t()) -> end_stream | rst | unknown.
 reason(StreamId, #closed{reasons = Reasons}) ->
     case maps:get(StreamId, Reasons, unknown) of
-        no_content -> end_stream;
-        Reason     -> Reason
+        no_content      -> end_stream;
+        {rst_sent, _}   -> rst;
+        Reason          -> Reason
     end.
 
 %% @doc True when StreamId closed after a response with no content was sent.
 -spec no_content(non_neg_integer(), t()) -> boolean().
 no_content(StreamId, #closed{reasons = Reasons}) ->
     maps:get(StreamId, Reasons, unknown) =:= no_content.
+
+%% @doc Take a DATA frame of Size bytes on StreamId out of the allowance of a
+%% stream this endpoint reset. RFC 9113 §5.1: the peer may have sent frames
+%% before it saw the RST_STREAM, and they are discarded. A closed stream gets no
+%% WINDOW_UPDATE, so the stream window the peer had left at the reset bounds
+%% what can be in flight; that is the allowance. Returns `no' when the stream
+%% is not one this endpoint reset, or the frame does not fit what is left, and
+%% the caller treats the frame as a stream error.
+%%
+%% A frame costs at least one byte, so empty frames do not go on for free.
+-spec discard(non_neg_integer(), non_neg_integer(), t()) -> {ok, t()} | no.
+discard(StreamId, Size, #closed{reasons = Reasons} = Closed) ->
+    case maps:find(StreamId, Reasons) of
+        {ok, {rst_sent, Allowance}} when Allowance >= max(Size, 1) ->
+            Left = Allowance - max(Size, 1),
+            {ok, Closed#closed{reasons = Reasons#{StreamId := {rst_sent, Left}}}};
+        _ ->
+            no
+    end.
 
 evict_records(Q, N, Acc) when N =< ?RECORDS_LIMIT ->
     {lists:reverse(Acc), Q, N};
@@ -106,6 +134,36 @@ reason_test_() ->
      ?_assertNot(no_content(1, C2)),
      ?_assertEqual(unknown, reason(11, C2)),
      ?_assertNot(no_content(11, C2))].
+
+discard_test_() ->
+    {[], C} = add(1, {rst_sent, 10}, new()),
+    {[], C1} = add(3, rst, C),
+    {[], C2} = add(5, end_stream, C1),
+    {ok, C3} = discard(1, 4, C2),
+    {ok, C4} = discard(1, 5, C3),
+    {ok, C5} = discard(1, 1, C4),
+    [%% A stream we reset reads as reset.
+     ?_assertEqual(rst, reason(1, C)),
+     %% The allowance is spent frame by frame, down to nothing.
+     ?_assertEqual(no, discard(1, 1, C5)),
+     ?_assertEqual(no, discard(1, 0, C5)),
+     %% A frame that does not fit is refused and spends nothing.
+     ?_assertEqual(no, discard(1, 11, C2)),
+     ?_assertMatch({ok, _}, discard(1, 10, C2)),
+     %% An empty frame costs a byte.
+     ?_assertMatch({ok, _}, discard(1, 0, C4)),
+     ?_assertEqual(no, discard(1, 0, C5)),
+     %% Only a stream we reset has an allowance.
+     ?_assertEqual(no, discard(3, 1, C2)),
+     ?_assertEqual(no, discard(5, 1, C2)),
+     ?_assertEqual(no, discard(7, 1, C2))].
+
+discard_survives_eviction_test_() ->
+    {[], C} = add(1, {rst_sent, 100}, new()),
+    %% Past the records limit the full record goes; the allowance stays.
+    {Evicted, C1} = add_all(lists:seq(3, 2 * (?RECORDS_LIMIT + 1), 2), end_stream, C),
+    [?_assert(lists:member(1, Evicted)),
+     ?_assertMatch({ok, _}, discard(1, 100, C1))].
 
 records_limit_test_() ->
     Ids = lists:seq(1, 2 * ?RECORDS_LIMIT + 5, 2),
