@@ -1915,7 +1915,7 @@ too_large(StreamId, Stream, Notify, #state{mode = Mode} = State0) ->
                false -> {cancel, State2}
            end,
     {ErrorCode, State3} = Code,
-    close_stream(StreamId, rst, sent_rst(StreamId, ErrorCode, State3)).
+    close_stream(StreamId, rst_sent, sent_rst(StreamId, ErrorCode, State3)).
 
 answer_413(StreamId, #state{encode_context = EncCtx} = State) ->
     Headers = [{<<":status">>, <<"413">>}, {<<"content-length">>, <<"0">>}],
@@ -2041,9 +2041,11 @@ handle_data_frame(StreamId, Data, EndStream, FlowControlled,
                     %% is a CONNECTION error STREAM_CLOSED.
                     {error, stream_closed, State0a};
                 {ok, #stream{state = closed, closed_reason = rst}} ->
-                    %% RFC 9113 §5.1: after RST_STREAM, further DATA is a
-                    %% stream error STREAM_CLOSED.
-                    {ok, connected, sent_rst(StreamId, stream_closed, State0a)};
+                    %% RFC 9113 §5.1: after the peer's RST_STREAM, further
+                    %% DATA is a stream error STREAM_CLOSED. After ours, what
+                    %% was already in flight is discarded.
+                    {ok, connected,
+                     discard_data_after_reset(StreamId, FlowControlled, State0a)};
                 {ok, _} ->
                     %% half_closed_remote etc.: stream-scoped STREAM_CLOSED.
                     {ok, connected, reset_stream(StreamId, stream_closed, State0a)};
@@ -2053,7 +2055,8 @@ handle_data_frame(StreamId, Data, EndStream, FlowControlled,
                             %% Exact: peer END_STREAM then more DATA → conn error.
                             {error, stream_closed, State0a};
                         rst ->
-                            {ok, connected, sent_rst(StreamId, stream_closed, State0a)};
+                            {ok, connected,
+                             discard_data_after_reset(StreamId, FlowControlled, State0a)};
                         unknown ->
                             case in_closed_stream_range(StreamId, State0a) of
                                 true ->
@@ -2805,7 +2808,7 @@ handle_cancel_stream(From, StreamId, ErrorCode, #state{streams = Streams} = Stat
     case maps:find(StreamId, Streams) of
         {ok, #stream{state = StreamState}} when StreamState =/= closed ->
             send_rst_stream(StreamId, ErrorCode, State),
-            State1 = close_stream(StreamId, rst, State),
+            State1 = close_stream(StreamId, rst_sent, State),
             {keep_state, State1, [{reply, From, ok}]};
         {ok, _} ->
             {keep_state, State, [{reply, From, {error, stream_closed}}]};
@@ -3233,9 +3236,17 @@ b2i(false) -> 0.
 %% Mark a stream closed with an explicit reason and retain its record so
 %% later frames can be classified correctly per RFC 9113 §5.1.
 %% Reason: `end_stream` (natural close) → post-close frames are a connection
-%% error; `rst` (peer or local RST_STREAM) → post-close frames are a stream
-%% error. The FIFO is capped so memory stays bounded.
-close_stream(StreamId, Reason, #state{streams = Streams} = State0) ->
+%% error; `rst` (the peer sent RST_STREAM) → post-close frames are a stream
+%% error; `rst_sent` (we sent it) → the same, except that DATA the peer already
+%% had in flight is discarded (see `discard_data_after_reset/3`). The FIFO is
+%% capped so memory stays bounded.
+close_stream(StreamId, Reason0, #state{streams = Streams} = State0) ->
+    %% Both ways of ending in RST_STREAM are `rst` on the stream record and for
+    %% `settle_send_waiters/2`; only h2_closed_streams tells them apart.
+    Reason = case Reason0 of
+        rst_sent -> rst;
+        _        -> Reason0
+    end,
     %% Flip state via put_stream/3 so the counters are decremented once
     %% (idempotent: a stream already closed has Old = closed, delta 0).
     %% A stream that ended on a no-content response is remembered as
@@ -3243,6 +3254,8 @@ close_stream(StreamId, Reason, #state{streams = Streams} = State0) ->
     %% evicted still succeeds (after_response_gate/4).
     KeptReason = case maps:find(StreamId, Streams) of
         {ok, #stream{no_content_sent = true}} when Reason =:= end_stream -> no_content;
+        {ok, Stream0} when Reason0 =:= rst_sent -> {rst_sent, in_flight_allowance(Stream0)};
+        _ when Reason0 =:= rst_sent -> {rst_sent, 0};
         _ -> Reason
     end,
     State = case maps:find(StreamId, Streams) of
@@ -3263,6 +3276,28 @@ close_stream(StreamId, Reason, #state{streams = Streams} = State0) ->
     #state{streams = Streams1, closed = Closed} = State,
     {Evicted, Closed1} = h2_closed_streams:add(StreamId, KeptReason, Closed),
     State#state{streams = maps:without(Evicted, Streams1), closed = Closed1}.
+
+%% RFC 9113 §5.1: after we reset a stream the peer can still have DATA on the
+%% way. A closed stream gets no WINDOW_UPDATE, so what the peer may have in
+%% flight is what is left of the stream window it was given, and nothing if it
+%% had already ended its side (it may not send more).
+in_flight_allowance(#stream{state = half_closed_remote}) -> 0;
+in_flight_allowance(#stream{state = closed}) -> 0;
+in_flight_allowance(#stream{recv_window_size = Window}) -> max(Window, 0).
+
+%% DATA on a stream that was reset (RFC 9113 §5.1). One we reset ourselves may
+%% have frames in flight that the peer sent before it saw the RST_STREAM: they
+%% are discarded without a second reset (§5.4.2: an endpoint SHOULD NOT send
+%% more than one), within what the stream window left it (see
+%% h2_closed_streams:discard/3). The payload was already counted against the
+%% connection window by handle_data_frame/5 (§6.9). Anything else, a stream the
+%% peer reset or more than the window allowed, is a stream error
+%% STREAM_CLOSED, which counts against the reset budget.
+discard_data_after_reset(StreamId, FlowControlled, #state{closed = Closed} = State) ->
+    case h2_closed_streams:discard(StreamId, FlowControlled, Closed) of
+        {ok, Closed1} -> State#state{closed = Closed1};
+        no            -> sent_rst(StreamId, stream_closed, State)
+    end.
 
 %% O(1): active_stream_count is kept in sync by put_stream/3.
 count_active_streams(#state{active_stream_count = N}) ->
@@ -3490,7 +3525,7 @@ reset_stream(StreamId, ErrorCode, #state{streams = Streams} = State) ->
         {ok, #stream{state = StreamState}} when StreamState =/= closed ->
             State1 = dispatch_stream_event(
                        StreamId, {stream_reset, StreamId, ErrorCode}, State),
-            close_stream(StreamId, rst, sent_rst(StreamId, ErrorCode, State1));
+            close_stream(StreamId, rst_sent, sent_rst(StreamId, ErrorCode, State1));
         _ ->
             sent_rst(StreamId, ErrorCode, State)
     end.
