@@ -121,6 +121,10 @@
 -type status() :: 100..599.
 -type error_code() :: h2_error:error_code().
 -type server_ref() :: {pid(), reference(), inet:port_number()}.
+-type conn_info() :: #{
+    peer := {ok, {inet:ip_address(), inet:port_number()}} | {error, term()},
+    peercert := {ok, binary()} | {error, term()}
+}.
 
 -type connect_opts() :: #{
     transport => tcp | ssl,
@@ -194,7 +198,7 @@
 }.
 
 -export_type([connection/0, stream_id/0, headers/0, status/0, error_code/0]).
--export_type([connect_opts/0, server_opts/0, server_ref/0]).
+-export_type([connect_opts/0, server_opts/0, server_ref/0, conn_info/0]).
 
 %% ============================================================================
 %% Client API
@@ -805,8 +809,12 @@ handle_server_connection(Socket, Handler, ConnOpts, Transport) ->
         {ok, Conn} ->
             case TransferFn(Socket, Conn) of
                 ok ->
+                    ConnInfo = #{
+                        peer => h2_connection:peername(Conn),
+                        peercert => h2_connection:peercert(Conn)
+                    },
                     _ = h2_connection:activate(Conn),
-                    server_connection_loop(Conn, Handler);
+                    server_connection_loop(Conn, Handler, ConnInfo);
                 {error, _} ->
                     ignore_errors(fun() -> h2_connection:close(Conn) end),
                     ignore_errors(fun() -> close_socket(Transport, Socket) end)
@@ -849,7 +857,7 @@ tcp_acceptor_loop_inner(#{listen_socket := ListenSocket, handler := Handler,
             tcp_acceptor_loop_inner(State)
     end.
 
-server_connection_loop(Conn, Handler) ->
+server_connection_loop(Conn, Handler, ConnInfo) ->
     receive
         {h2, Conn, {request, StreamId, Method, Path, Headers}} ->
             spawn(fun() ->
@@ -864,15 +872,15 @@ server_connection_loop(Conn, Handler) ->
                                                             <<"Internal Server Error">>, true) end)
                 end
             end),
-            server_connection_loop(Conn, Handler);
+            server_connection_loop(Conn, Handler, ConnInfo);
         {h2, Conn, {data, _StreamId, _Data, _IsFin}} ->
             %% Data received (for POST/PUT bodies)
-            server_connection_loop(Conn, Handler);
+            server_connection_loop(Conn, Handler, ConnInfo);
         {h2, Conn, {peer_settings, Settings}} ->
             %% Only sent with notify_peer_settings => true. Run inline so
             %% successive notifications reach the handler in order.
             invoke_peer_settings(Handler, Conn, Settings),
-            server_connection_loop(Conn, Handler);
+            server_connection_loop(Conn, Handler, ConnInfo);
         {h2, Conn, {closed, _Reason}} ->
             ok;
         {h2, Conn, {goaway, _LastStreamId, _ErrorCode}} ->
@@ -880,19 +888,19 @@ server_connection_loop(Conn, Handler) ->
             %% complete (RFC 9113 §6.8), so answer with a graceful GOAWAY:
             %% the connection closes once they have ended.
             _ = ignore_errors(fun() -> h2:goaway(Conn) end),
-            server_connection_loop(Conn, Handler);
+            server_connection_loop(Conn, Handler, ConnInfo);
         {'EXIT', Conn, Reason} ->
             exit(clean_exit(Reason));
         {'EXIT', _From, normal} ->
             %% A linked caller ending normally leaves the connection up,
             %% as it did before exits were trapped.
-            server_connection_loop(Conn, Handler);
+            server_connection_loop(Conn, Handler, ConnInfo);
         {'EXIT', _From, Reason} ->
             exit(Reason);
         Other ->
             logger:debug("h2 server_connection_loop: unexpected message ~tp",
                          [Other]),
-            server_connection_loop(Conn, Handler)
+            server_connection_loop(Conn, Handler, ConnInfo)
     end.
 
 clean_exit(normal) -> normal;
@@ -1096,6 +1104,10 @@ get_peer_settings(Conn) ->
     h2_connection:get_peer_settings(Conn).
 
 %% @doc Return the address of the connection's peer.
+%%
+%% A connection reads the peer address once, when it starts, so repeated calls
+%% do not query the underlying socket and it still answers while it closes;
+%% once it is gone the call returns `{error, closed}'.
 -spec peername(connection()) ->
     {ok, {inet:ip_address(), inet:port_number()}} | {error, term()}.
 peername(Conn) ->

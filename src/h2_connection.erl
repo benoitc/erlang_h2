@@ -36,7 +36,7 @@
 -export([cancel_stream/2, cancel_stream/3]).
 -export([send_goaway/1, send_goaway/2, close/1]).
 -export([get_settings/1, get_peer_settings/1, peername/1, peercert/1, connection_info/1]).
--export([sock_peercert/1, sock_connection_info/1]).
+-export([sock_peername/1, sock_peercert/1, sock_connection_info/1]).
 -export([controlling_process/2]).
 -export([verify_stream_counts/1]).
 
@@ -297,6 +297,7 @@
 
     %% Read once in init/1, after the TLS handshake, and answered from here in
     %% every state, `closing' included.
+    peer = {error, closed} :: {ok, {inet:ip_address(), inet:port_number()}} | {error, term()},
     peercert = {error, closed} :: {ok, binary()} | {error, term()},
     conn_info = {error, closed} :: {ok, map()} | {error, term()}
 }).
@@ -548,11 +549,12 @@ get_settings(Conn) ->
 get_peer_settings(Conn) ->
     gen_statem:call(Conn, get_peer_settings).
 
-%% @doc Return the address of the connection's peer.
+%% @doc Return the address of the connection's peer, read when the connection
+%% started. `{error, closed}' when the connection is gone.
 -spec peername(pid()) ->
     {ok, {inet:ip_address(), inet:port_number()}} | {error, term()}.
 peername(Conn) ->
-    gen_statem:call(Conn, peername).
+    call_or_closed(Conn, peername).
 
 %% @doc Return the peer's TLS certificate (DER), read when the connection
 %% started. `{error, no_peercert}' when the peer sent none or the connection
@@ -661,6 +663,7 @@ init({Mode, Socket, Owner, Opts}) ->
             maps:get(notify_stream_available, Opts, false) =:= true,
         %% Every caller starts us after the TLS handshake, so the values are
         %% final. The ssl calls work before the socket is handed to us.
+        peer = sock_peername(Socket),
         peercert = sock_peercert(Socket),
         conn_info = sock_connection_info(Socket)
     },
@@ -1008,6 +1011,8 @@ closing(info, {tcp, _Socket, _Data}, State) ->
 closing(info, {ssl, _Socket, _Data}, State) ->
     {keep_state, State};
 
+closing({call, From}, peername, #state{peer = Peer}) ->
+    {keep_state_and_data, [{reply, From, Peer}]};
 closing({call, From}, peercert, #state{peercert = Cert}) ->
     {keep_state_and_data, [{reply, From, Cert}]};
 closing({call, From}, connection_info, #state{conn_info = Info}) ->
@@ -2955,7 +2960,7 @@ handle_call_early(From, Request, StateName, #state{waiters = Waiters} = State) -
         get_peer_settings ->
             {keep_state, State, [{reply, From, State#state.peer_settings}]};
         peername ->
-            {keep_state, State, [{reply, From, do_peername(State)}]};
+            {keep_state, State, [{reply, From, State#state.peer}]};
         peercert ->
             {keep_state, State, [{reply, From, State#state.peercert}]};
         connection_info ->
@@ -3033,7 +3038,7 @@ handle_call_common(From, Request, _StateName, State) ->
         get_peer_settings ->
             {keep_state, State, [{reply, From, State#state.peer_settings}]};
         peername ->
-            {keep_state, State, [{reply, From, do_peername(State)}]};
+            {keep_state, State, [{reply, From, State#state.peer}]};
         peercert ->
             {keep_state, State, [{reply, From, State#state.peercert}]};
         connection_info ->
@@ -3045,12 +3050,14 @@ handle_call_common(From, Request, _StateName, State) ->
             {keep_state, State, [{reply, From, {error, unknown_request}}]}
     end.
 
-do_peername(#state{socket = undefined}) ->
-    {error, not_connected};
-do_peername(#state{socket = Socket, transport = gen_tcp}) ->
-    inet:peername(Socket);
-do_peername(#state{socket = Socket, transport = ssl}) ->
-    ssl:peername(Socket).
+%% @doc The peer address of a socket, as `peername/1' answers it.
+-spec sock_peername(gen_tcp:socket() | ssl:sslsocket()) ->
+    {ok, {inet:ip_address(), inet:port_number()}} | {error, term()}.
+sock_peername(Socket) ->
+    case is_ssl_socket(Socket) of
+        true  -> ssl:peername(Socket);
+        false -> inet:peername(Socket)
+    end.
 
 %% @doc The peer certificate of a socket, as `peercert/1' answers it.
 -spec sock_peercert(gen_tcp:socket() | ssl:sslsocket()) ->
