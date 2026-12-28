@@ -531,6 +531,7 @@ build_server_ssl_opts(Cert, Key, Opts) ->
                 {versions, ['tlsv1.2', 'tlsv1.3']},
                 {honor_cipher_order, true},
                 {reuseaddr, true},
+                {nodelay, true},
                 {active, false},
                 {mode, binary},
                 {backlog, maps:get(backlog, Opts, 1024)},
@@ -551,6 +552,7 @@ start_server_tcp(Port, Opts) ->
             NumAcceptors = maps:get(acceptors, Opts, erlang:system_info(schedulers)),
             TCPOpts = [
                 {reuseaddr, true},
+                {nodelay, true},
                 {active, false},
                 {mode, binary},
                 {packet, raw},
@@ -1220,5 +1222,12 @@ merge_opts_test() ->
     ?assertEqual(1, proplists:get_value(a, Merged)),
     ?assertEqual(3, proplists:get_value(b, Merged)),
     ?assertEqual(4, proplists:get_value(c, Merged)).
+
+build_server_ssl_opts_nodelay_test() ->
+    {ok, DefaultOpts} = build_server_ssl_opts("cert.pem", "key.pem", #{}),
+    ?assertEqual(true, proplists:get_value(nodelay, DefaultOpts)),
+    {ok, OverrideOpts} = build_server_ssl_opts("cert.pem", "key.pem",
+                                               #{ssl_opts => [{nodelay, false}]}),
+    ?assertEqual(false, proplists:get_value(nodelay, OverrideOpts)).
 
 -endif.
