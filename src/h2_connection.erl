@@ -299,7 +299,15 @@
     %% every state, `closing' included.
     peer = {error, closed} :: {ok, {inet:ip_address(), inet:port_number()}} | {error, term()},
     peercert = {error, closed} :: {ok, binary()} | {error, term()},
-    conn_info = {error, closed} :: {ok, map()} | {error, term()}
+    conn_info = {error, closed} :: {ok, map()} | {error, term()},
+
+    %% Server-side connection-level defaults for embedders (opt-in).
+    %% `default_flow_control = manual' starts every accepted stream in manual
+    %% flow-control mode from byte 0 (closing the race before set_stream_handler).
+    %% `default_stream_handler = Pid' routes per-stream events for streams
+    %% without a per-stream handler directly to Pid instead of buffering.
+    default_flow_control = auto :: auto | manual,
+    default_stream_handler :: pid() | undefined
 }).
 
 %% ============================================================================
@@ -332,10 +340,11 @@ start_link(Mode, Socket, Owner, Opts) ->
     end.
 
 %% @doc Check the connection options a caller can get wrong:
-%% `connection_window_size', `max_body_size' and `goaway_timeout'. start/4
-%% and start_link/4 call it, so do the h2 calls that would otherwise open or
-%% take a socket first. Checked before the start rather than in init/1: a
-%% failing init/1 logs a crash report for what is a caller error.
+%% `connection_window_size', `max_body_size', `goaway_timeout',
+%% `flow_control' and `stream_handler'. start/4 and start_link/4 call it, so
+%% do the h2 calls that would otherwise open or take a socket first. Checked
+%% before the start rather than in init/1: a failing init/1 logs a crash
+%% report for what is a caller error.
 -spec check_opts(map()) -> ok | {error, term()}.
 check_opts(Opts) ->
     case maps:get(connection_window_size, Opts, ?DEFAULT_INITIAL_WINDOW_SIZE) of
@@ -345,12 +354,24 @@ check_opts(Opts) ->
             try
                 _ = max_body_size(Opts),
                 _ = goaway_timeout(maps:get(goaway_timeout, Opts, ?GOAWAY_TIMEOUT_MS)),
-                ok
+                check_embedder_opts(Opts)
             catch
                 error:{badarg, _} = Reason -> {error, Reason}
             end;
         V ->
             {error, {invalid_option, {connection_window_size, V}}}
+    end.
+
+check_embedder_opts(Opts) ->
+    case maps:get(flow_control, Opts, auto) of
+        FC when FC =:= auto; FC =:= manual ->
+            case maps:get(stream_handler, Opts, undefined) of
+                undefined -> ok;
+                Pid when is_pid(Pid) -> ok;
+                BadPid -> {error, {invalid_option, {stream_handler, BadPid}}}
+            end;
+        BadFC ->
+            {error, {invalid_option, {flow_control, BadFC}}}
     end.
 
 %% @doc Wait for the connection to reach connected state.
@@ -665,7 +686,15 @@ init({Mode, Socket, Owner, Opts}) ->
         %% final. The ssl calls work before the socket is handed to us.
         peer = sock_peername(Socket),
         peercert = sock_peercert(Socket),
-        conn_info = sock_connection_info(Socket)
+        conn_info = sock_connection_info(Socket),
+        default_flow_control = case Mode of
+            server -> maps:get(flow_control, Opts, auto);
+            client -> auto
+        end,
+        default_stream_handler = case Mode of
+            server -> maps:get(stream_handler, Opts, undefined);
+            client -> undefined
+        end
     },
 
     %% Note: Socket is NOT set to active here - it will be activated
@@ -1760,8 +1789,18 @@ handle_server_initial(StreamId, Stream, Headers, Protocol, EndStream, State) ->
             end
     end.
 
-commit_server_initial(StreamId, Stream, Headers, Protocol, ExpectedCL, EndStream, State) ->
+commit_server_initial(StreamId, Stream, Headers, Protocol, ExpectedCL, EndStream,
+                      #state{default_stream_handler = DefaultHandler} = State) ->
     {Method, Path, OtherHeaders} = h2_headers:extract_request_headers(Headers),
+    %% END_STREAM on the request HEADERS means the request has no body. Emit
+    %% the trailing empty DATA event (buffered until a stream handler
+    %% registers, or sent to default_stream_handler if configured) so handlers
+    %% waiting on end-of-stream don't hang. Mirrors finalize_client_initial
+    %% and quic_h3.
+    RecvBuf = case EndStream andalso DefaultHandler =:= undefined of
+        true  -> [{data, StreamId, <<>>, true} | Stream#stream.recv_buffer];
+        false -> Stream#stream.recv_buffer
+    end,
     %% RFC 7540 §8.3: a CONNECT stream becomes a tunnel only once the 2xx
     %% response is sent. Keep tunnel=false here; handle_send_response flips it.
     Stream1 = Stream#stream{
@@ -1771,20 +1810,17 @@ commit_server_initial(StreamId, Stream, Headers, Protocol, ExpectedCL, EndStream
         tunnel = false,
         protocol = Protocol,
         expected_body_length = ExpectedCL,
-        body_forbidden = Method =:= <<"HEAD">>
+        body_forbidden = Method =:= <<"HEAD">>,
+        recv_buffer = RecvBuf
     },
     State1 = put_stream(StreamId, Stream1, State),
     State2 = State1#state{last_peer_stream_id =
                             max(StreamId, State1#state.last_peer_stream_id)},
     notify_owner({h2, self(), {request, StreamId, Method, Path, OtherHeaders}}, State2),
-    %% END_STREAM on the request HEADERS means the request has no body. Emit
-    %% the trailing empty DATA event (buffered until a stream handler
-    %% registers) so handlers waiting on end-of-stream don't hang. Mirrors
-    %% finalize_client_initial and quic_h3.
-    case EndStream of
+    case EndStream andalso is_pid(DefaultHandler) of
         true ->
-            State3 = dispatch_stream_event(StreamId, {data, StreamId, <<>>, true}, State2),
-            {ok, connected, State3};
+            _ = DefaultHandler ! {h2, self(), {data, StreamId, <<>>, true}},
+            {ok, connected, State2};
         false ->
             {ok, connected, State2}
     end.
@@ -2820,7 +2856,8 @@ handle_cancel_stream(From, StreamId, ErrorCode, #state{streams = Streams} = Stat
 
 handle_set_stream_handler(From, StreamId, Pid, Opts, #state{streams = Streams} = State) ->
     case maps:find(StreamId, Streams) of
-        {ok, #stream{recv_buffer = Buf} = Stream} ->
+        {ok, #stream{recv_buffer = Buf, flow_control = OldFlow,
+                     unacked = Unacked} = Stream} ->
             %% Default: the connection replays every previously-buffered event
             %% (response/data/trailers/informational/stream_reset) to the handler
             %% pid, in arrival order, so anything that raced ahead of registration
@@ -2828,13 +2865,25 @@ handle_set_stream_handler(From, StreamId, Pid, Opts, #state{streams = Streams} =
             %% get the raw DATA buffer back as [{Data,Fin}] and forward it by hand
             %% (kept for the existing WebSocket/MASQUE callers).
             HandToCaller = maps:get(drain_buffer, Opts, false),
-            FlowControl = case maps:get(flow_control, Opts, Stream#stream.flow_control) of
+            FlowControl = case maps:get(flow_control, Opts, OldFlow) of
                 manual -> manual;
                 _      -> auto
             end,
+            NewUnacked = case FlowControl of
+                auto   -> 0;
+                manual -> Unacked
+            end,
             Stream1 = Stream#stream{handler = Pid, recv_buffer = [],
-                                    flow_control = FlowControl},
+                                    flow_control = FlowControl,
+                                    unacked = NewUnacked},
             State1 = put_stream(StreamId, Stream1, State),
+            %% If transitioning manual -> auto while bytes were held unacked,
+            %% replenish the receive window so the stream cannot stall.
+            State2 = case OldFlow =:= manual andalso FlowControl =:= auto
+                          andalso Unacked > 0 of
+                true  -> maybe_send_window_update(StreamId, 0, State1);
+                false -> State1
+            end,
             Ordered = lists:reverse(Buf),
             Reply = case HandToCaller of
                 true ->
@@ -2849,7 +2898,7 @@ handle_set_stream_handler(From, StreamId, Pid, Opts, #state{streams = Streams} =
                     end, Ordered),
                     ok
             end,
-            {keep_state, State1, [{reply, From, Reply}]};
+            {keep_state, State2, [{reply, From, Reply}]};
         error ->
             {keep_state, State, [{reply, From, {error, unknown_stream}}]}
     end.
@@ -2871,10 +2920,11 @@ dispatch_data(StreamId, Stream, Data, Fin, State) ->
 %% Route a stream-scoped event for an *in-flight* (not-yet-committed) #stream
 %% record, returning the possibly-updated record plus state. One choke point for
 %% every per-stream event (data/response/trailers/informational/stream_reset):
-%%   1. handler registered      -> deliver to the handler pid
-%%   2. dispatch_mode = buffer  -> hold in recv_buffer for later replay
-%%   3. client, no handler      -> deliver to the owner (legacy client behaviour)
-%%   4. server, no handler      -> buffer (legacy "buffer until set_stream_handler")
+%%   1. per-stream handler registered -> deliver to the handler pid
+%%   2. dispatch_mode = buffer        -> hold in recv_buffer for later replay
+%%   3. client, no handler            -> deliver to the owner (legacy client)
+%%   4. server, default_stream_handler set -> deliver to default_stream_handler
+%%   5. server, no handler            -> buffer (legacy "buffer until set_stream_handler")
 dispatch_stream_event_inflight(_StreamId, #stream{handler = Pid} = Stream, Event, State)
   when is_pid(Pid) ->
     _ = Pid ! {h2, self(), Event},
@@ -2885,6 +2935,11 @@ dispatch_stream_event_inflight(_StreamId, #stream{dispatch_mode = buffer,
 dispatch_stream_event_inflight(_StreamId, #stream{} = Stream, Event,
                                #state{mode = client} = State) ->
     notify_owner({h2, self(), Event}, State),
+    {Stream, State};
+dispatch_stream_event_inflight(_StreamId, #stream{} = Stream, Event,
+                               #state{default_stream_handler = Pid} = State)
+  when is_pid(Pid) ->
+    _ = Pid ! {h2, self(), Event},
     {Stream, State};
 dispatch_stream_event_inflight(_StreamId, #stream{recv_buffer = Buf} = Stream, Event, State) ->
     {Stream#stream{recv_buffer = [Event | Buf]}, State}.
@@ -3146,7 +3201,8 @@ validate_stream_id(StreamId, server, #state{last_peer_stream_id = LastPeer}) ->
 
 get_or_create_stream(StreamId, #state{streams = Streams,
                                        peer_initial_window_size = InitialWindow,
-                                       local_settings = LocalSettings} = _State) ->
+                                       local_settings = LocalSettings,
+                                       default_flow_control = DefaultFlow} = _State) ->
     case maps:find(StreamId, Streams) of
         {ok, Stream} ->
             Stream;
@@ -3156,7 +3212,8 @@ get_or_create_stream(StreamId, #state{streams = Streams,
                 id = StreamId,
                 state = idle,
                 window_size = InitialWindow,
-                recv_window_size = RecvWindow
+                recv_window_size = RecvWindow,
+                flow_control = DefaultFlow
             }
     end.
 
@@ -3589,17 +3646,23 @@ notify_owner(Msg, #state{owner = Owner}) ->
     Owner ! Msg,
     ok.
 
-%% Deliver Event to every distinct registered stream handler. Used on
-%% connection-wide teardown (GOAWAY / closed) so a per-stream bidi process is
-%% told its connection is going away even though it does not own the connection.
+%% Deliver Event to every distinct registered stream handler (and any
+%% connection-level default_stream_handler). Used on connection-wide teardown
+%% (GOAWAY / closed) so a per-stream bidi process or embedder router is told
+%% its connection is going away even though it does not own the connection.
 %% The owner is excluded — it is notified separately, exactly once.
-notify_all_handlers(Event, #state{streams = Streams, owner = Owner}) ->
+notify_all_handlers(Event, #state{streams = Streams, owner = Owner,
+                                  default_stream_handler = DefaultHandler}) ->
+    Pids0 = case is_pid(DefaultHandler) andalso DefaultHandler =/= Owner of
+        true  -> #{DefaultHandler => true};
+        false -> #{}
+    end,
     Pids = maps:fold(fun(_Id, #stream{handler = Pid}, Acc)
                            when is_pid(Pid), Pid =/= Owner ->
                              Acc#{Pid => true};
                         (_Id, _Stream, Acc) ->
                              Acc
-                     end, #{}, Streams),
+                     end, Pids0, Streams),
     _ = [Pid ! {h2, self(), Event} || Pid <- maps:keys(Pids)],
     ok.
 
