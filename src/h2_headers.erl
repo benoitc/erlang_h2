@@ -21,6 +21,8 @@
 %% Message framing rules that follow from the headers.
 -export([no_content_status/2, end_stream_body_mismatch/2]).
 
+-compile({inline, [is_lower_tchar/1, is_tchar/1, is_banned_conn_header/1]}).
+
 -type headers() :: [{binary(), binary()}].
 
 -spec validate_initial_headers(client | server, headers()) ->
@@ -46,24 +48,29 @@ end_stream_body_mismatch(CL, true) when CL > 0  -> true;
 end_stream_body_mismatch(_, _)                  -> false.
 
 strip_pseudo(Headers) ->
-    lists:filter(fun({N, _}) -> not is_pseudo_header(N) end, Headers).
+    [H || {N, _} = H <- Headers, not is_pseudo_header(N)].
 
 %% RFC 9113 §8.1.1: Content-Length parser. Multiple headers with the same
 %% value collapse into one; mismatched values are malformed. Non-numeric or
 %% negative values are malformed.
 parse_content_length(Headers) ->
-    Values = [V || {<<"content-length">>, V} <- Headers],
-    case lists:usort(Values) of
-        [] ->
-            {ok, undefined};
-        [Single] ->
-            case parse_nonneg_integer(Single) of
-                {ok, N} -> {ok, N};
-                error -> {error, protocol_error}
-            end;
-        _ ->
-            {error, protocol_error}
-    end.
+    parse_content_length(Headers, undefined).
+
+parse_content_length([], undefined) ->
+    {ok, undefined};
+parse_content_length([], Val) ->
+    case parse_nonneg_integer(Val) of
+        {ok, N} -> {ok, N};
+        error -> {error, protocol_error}
+    end;
+parse_content_length([{<<"content-length">>, V} | Rest], undefined) ->
+    parse_content_length(Rest, V);
+parse_content_length([{<<"content-length">>, V} | Rest], V) ->
+    parse_content_length(Rest, V);
+parse_content_length([{<<"content-length">>, _} | _], _Prev) ->
+    {error, protocol_error};
+parse_content_length([_ | Rest], Acc) ->
+    parse_content_length(Rest, Acc).
 
 parse_nonneg_integer(Bin) ->
     try binary_to_integer(Bin) of
@@ -73,72 +80,255 @@ parse_nonneg_integer(Bin) ->
         _:_ -> error
     end.
 
-%% Validate an initial request/response HEADERS block per RFC 7540 §8.1.2.
+%% Validate an initial request/response HEADERS block per RFC 9113 §8.2-§8.3
+%% and RFC 8441 §4 in a single pass over Headers.
 %% Checks: pseudo-header order/set/duplicates, lowercase header names,
-%% connection-specific headers, TE header restriction, :path syntax
-%% (requests), :authority vs Host consistency (requests).
-validate_initial_headers(Mode, Headers) ->
-    Checks = [
-        fun() -> check_pseudo_order(Headers) end,
-        fun() -> check_pseudo_set(Mode, Headers) end,
-        fun() -> check_lowercase_names(Headers) end,
-        fun() -> check_connection_headers(Headers) end,
-        fun() -> check_request_specific(Mode, Headers) end
-    ],
-    run_checks(Checks).
+%% forbidden value bytes and leading/trailing whitespace, connection-specific
+%% headers, TE header restriction, :path syntax (requests), :authority
+%% userinfo and :authority vs Host consistency (requests).
+validate_initial_headers(server, Headers) ->
+    validate_request_headers(Headers, pseudo,
+                             undefined, undefined, undefined,
+                             undefined, undefined, undefined, false);
+validate_initial_headers(client, Headers) ->
+    validate_response_headers(Headers, pseudo, false, false).
 
-%% Validate a trailing HEADERS block per RFC 7540 §8.1:
-%% MUST have END_STREAM and MUST NOT contain any pseudo-header.
+%% Validate a trailing HEADERS block per RFC 9113 §8.1:
+%% MUST have END_STREAM, MUST NOT contain any pseudo-header, and must satisfy
+%% field name/value and connection-specific header rules.
 validate_trailers(Headers, true) ->
-    Checks = [
-        fun() -> check_no_pseudo_in_trailers(Headers) end,
-        fun() -> check_lowercase_names(Headers) end,
-        fun() -> check_connection_headers(Headers) end
-    ],
-    run_checks(Checks);
+    validate_trailer_headers(Headers, false);
 validate_trailers(_Headers, false) ->
     {error, protocol_error}.
 
-run_checks([]) -> ok;
-run_checks([F | Rest]) ->
-    case F() of
-        ok -> run_checks(Rest);
-        Err -> Err
+%% Single-pass validator for request HEADERS (RFC 9113 §8.2, §8.3.1, §8.5;
+%% RFC 8441 §4).
+validate_request_headers([], _Phase, Method, Scheme, Path, Authority, Protocol,
+                         Host, _HasTE) ->
+    validate_request_pseudos(Method, Scheme, Path, Authority, Protocol, Host);
+validate_request_headers([{<<":method">>, Value} | Rest], pseudo,
+                         undefined, Scheme, Path, Authority, Protocol, Host, HasTE) ->
+    case bad_value(Value) of
+        true  -> {error, protocol_error};
+        false -> validate_request_headers(Rest, pseudo, Value, Scheme, Path,
+                                          Authority, Protocol, Host, HasTE)
+    end;
+validate_request_headers([{<<":scheme">>, Value} | Rest], pseudo,
+                         Method, undefined, Path, Authority, Protocol, Host, HasTE) ->
+    case bad_value(Value) of
+        true  -> {error, protocol_error};
+        false -> validate_request_headers(Rest, pseudo, Method, Value, Path,
+                                          Authority, Protocol, Host, HasTE)
+    end;
+validate_request_headers([{<<":path">>, Value} | Rest], pseudo,
+                         Method, Scheme, undefined, Authority, Protocol, Host, HasTE) ->
+    case bad_value(Value) of
+        true  -> {error, protocol_error};
+        false -> validate_request_headers(Rest, pseudo, Method, Scheme, Value,
+                                          Authority, Protocol, Host, HasTE)
+    end;
+validate_request_headers([{<<":authority">>, Value} | Rest], pseudo,
+                         Method, Scheme, Path, undefined, Protocol, Host, HasTE) ->
+    %% RFC 9113 §8.3.1: `:authority` MUST NOT include the deprecated userinfo
+    %% subcomponent.
+    case bad_value(Value) orelse binary:match(Value, <<"@">>) =/= nomatch of
+        true  -> {error, protocol_error};
+        false -> validate_request_headers(Rest, pseudo, Method, Scheme, Path,
+                                          Value, Protocol, Host, HasTE)
+    end;
+validate_request_headers([{<<":protocol">>, Value} | Rest], pseudo,
+                         Method, Scheme, Path, Authority, undefined, Host, HasTE) ->
+    case bad_value(Value) of
+        true  -> {error, protocol_error};
+        false -> validate_request_headers(Rest, pseudo, Method, Scheme, Path,
+                                          Authority, Value, Host, HasTE)
+    end;
+validate_request_headers([{<<$:, _/binary>>, _} | _], _Phase,
+                         _Method, _Scheme, _Path, _Authority, _Protocol, _Host, _HasTE) ->
+    %% Pseudo-header after regular header, duplicate pseudo-header, or
+    %% unknown/forbidden pseudo-header.
+    {error, protocol_error};
+validate_request_headers([{<<>>, _} | _], _Phase,
+                         _Method, _Scheme, _Path, _Authority, _Protocol, _Host, _HasTE) ->
+    {error, protocol_error};
+validate_request_headers([{<<"te">>, <<"trailers">>} | Rest], _Phase,
+                         Method, Scheme, Path, Authority, Protocol, Host, false) ->
+    validate_request_headers(Rest, regular, Method, Scheme, Path,
+                             Authority, Protocol, Host, true);
+validate_request_headers([{<<"te">>, _} | _], _Phase,
+                         _Method, _Scheme, _Path, _Authority, _Protocol, _Host, _HasTE) ->
+    %% RFC 9113 §8.2.2: TE is only allowed with the exact value "trailers"
+    %% (and not duplicated).
+    {error, protocol_error};
+validate_request_headers([{<<"host">>, Value} | Rest], _Phase,
+                         Method, Scheme, Path, Authority, Protocol, Host0, HasTE) ->
+    case bad_value(Value) of
+        true ->
+            {error, protocol_error};
+        false ->
+            Host = case Host0 of undefined -> Value; _ -> Host0 end,
+            validate_request_headers(Rest, regular, Method, Scheme, Path,
+                                     Authority, Protocol, Host, HasTE)
+    end;
+validate_request_headers([{Name, Value} | Rest], _Phase,
+                         Method, Scheme, Path, Authority, Protocol, Host, HasTE) ->
+    case is_banned_conn_header(Name)
+         orelse not valid_name_bytes(Name)
+         orelse bad_value(Value) of
+        true  -> {error, protocol_error};
+        false -> validate_request_headers(Rest, regular, Method, Scheme, Path,
+                                          Authority, Protocol, Host, HasTE)
     end.
 
-check_no_pseudo_in_trailers(Headers) ->
-    case [N || {<<$:, _/binary>> = N, _} <- Headers] of
-        [] -> ok;
+validate_request_pseudos(undefined, _Scheme, _Path, _Authority, _Protocol, _Host) ->
+    {error, protocol_error};
+validate_request_pseudos(<<"CONNECT">>, Scheme, Path, Authority, undefined, Host) ->
+    %% Vanilla CONNECT (RFC 9113 §8.5): `:authority` required,
+    %% `:scheme` and `:path` MUST be omitted.
+    case {Authority, Scheme, Path} of
+        {undefined, _, _} -> {error, protocol_error};
+        {_, undefined, undefined} -> check_host_consistency(Authority, Host);
         _ -> {error, protocol_error}
+    end;
+validate_request_pseudos(<<"CONNECT">>, Scheme, Path, Authority, Protocol, Host) ->
+    %% Extended CONNECT (RFC 8441 §4): `:method=CONNECT` plus `:protocol`
+    %% (RFC 9110 §5.6.2 token), `:scheme`, `:path`, `:authority` all REQUIRED.
+    case valid_token(Protocol) of
+        false ->
+            {error, protocol_error};
+        true ->
+            case {Scheme, Path, Authority} of
+                {undefined, _, _} -> {error, protocol_error};
+                {_, undefined, _} -> {error, protocol_error};
+                {_, <<>>, _} -> {error, protocol_error};
+                {_, _, undefined} -> {error, protocol_error};
+                _ -> check_host_consistency(Authority, Host)
+            end
+    end;
+validate_request_pseudos(_Method, _Scheme, _Path, _Authority, Protocol, _Host)
+  when Protocol =/= undefined ->
+    %% `:protocol` without method CONNECT is malformed.
+    {error, protocol_error};
+validate_request_pseudos(Method, Scheme, Path, Authority, undefined, Host) ->
+    case {Scheme, Path} of
+        {undefined, _} -> {error, protocol_error};
+        {_, undefined} -> {error, protocol_error};
+        {_, <<>>} -> {error, protocol_error};
+        _ ->
+            case check_path_value(Method, Scheme, Path) of
+                ok -> check_host_consistency(Authority, Host);
+                Err -> Err
+            end
     end.
 
-%% RFC 9113 §8.2: field names are lowercase RFC 7230 tchar (pseudo-headers
-%% start with ':'); values must not contain NUL/CR/LF nor have leading or
-%% trailing SP/HTAB.
-check_lowercase_names(Headers) ->
-    Bad = lists:any(fun bad_field/1, Headers),
-    case Bad of
-        true -> {error, protocol_error};
-        false -> ok
+check_path_value(Method, Scheme, Path)
+  when Scheme =:= <<"http">>; Scheme =:= <<"https">> ->
+    case Path of
+        <<$/, _/binary>> -> ok;
+        <<"*">> when Method =:= <<"OPTIONS">> -> ok;
+        _ -> {error, protocol_error}
+    end;
+check_path_value(_Method, _Scheme, _Path) ->
+    ok.
+
+check_host_consistency(undefined, _Host) -> ok;
+check_host_consistency(_Authority, undefined) -> ok;
+check_host_consistency(Same, Same) -> ok;
+check_host_consistency(Authority, Host) ->
+    case string:equal(Authority, Host, true) of
+        true  -> ok;
+        false -> {error, protocol_error}
     end.
 
-bad_field({<<>>, _}) -> true;
-bad_field({<<$:, Rest/binary>>, Value}) ->
-    %% Pseudo-header: rest must be lowercase tchar too.
-    not valid_name_bytes(Rest) orelse bad_value(Value);
-bad_field({Name, Value}) ->
-    not valid_name_bytes(Name) orelse bad_value(Value).
+%% Single-pass validator for response HEADERS (RFC 9113 §8.2, §8.3.2).
+validate_response_headers([], _Phase, true, _HasTE) ->
+    ok;
+validate_response_headers([], _Phase, false, _HasTE) ->
+    {error, protocol_error};
+validate_response_headers([{<<":status">>, Value} | Rest], pseudo, false, HasTE) ->
+    case bad_value(Value) of
+        true  -> {error, protocol_error};
+        false -> validate_response_headers(Rest, pseudo, true, HasTE)
+    end;
+validate_response_headers([{<<$:, _/binary>>, _} | _], _Phase, _HasStatus, _HasTE) ->
+    {error, protocol_error};
+validate_response_headers([{<<>>, _} | _], _Phase, _HasStatus, _HasTE) ->
+    {error, protocol_error};
+validate_response_headers([{<<"te">>, <<"trailers">>} | Rest], _Phase, HasStatus, false) ->
+    validate_response_headers(Rest, regular, HasStatus, true);
+validate_response_headers([{<<"te">>, _} | _], _Phase, _HasStatus, _HasTE) ->
+    {error, protocol_error};
+validate_response_headers([{Name, Value} | Rest], _Phase, HasStatus, HasTE) ->
+    case is_banned_conn_header(Name)
+         orelse not valid_name_bytes(Name)
+         orelse bad_value(Value) of
+        true  -> {error, protocol_error};
+        false -> validate_response_headers(Rest, regular, HasStatus, HasTE)
+    end.
+
+%% Single-pass validator for trailer HEADERS (RFC 9113 §8.1, §8.2).
+validate_trailer_headers([], _HasTE) ->
+    ok;
+validate_trailer_headers([{<<$:, _/binary>>, _} | _], _HasTE) ->
+    {error, protocol_error};
+validate_trailer_headers([{<<>>, _} | _], _HasTE) ->
+    {error, protocol_error};
+validate_trailer_headers([{<<"te">>, <<"trailers">>} | Rest], false) ->
+    validate_trailer_headers(Rest, true);
+validate_trailer_headers([{<<"te">>, _} | _], _HasTE) ->
+    {error, protocol_error};
+validate_trailer_headers([{Name, Value} | Rest], HasTE) ->
+    case is_banned_conn_header(Name)
+         orelse not valid_name_bytes(Name)
+         orelse bad_value(Value) of
+        true  -> {error, protocol_error};
+        false -> validate_trailer_headers(Rest, HasTE)
+    end.
+
+%% RFC 9113 §8.2.2: connection-specific header fields are forbidden in HTTP/2.
+is_banned_conn_header(<<"connection">>) -> true;
+is_banned_conn_header(<<"proxy-connection">>) -> true;
+is_banned_conn_header(<<"keep-alive">>) -> true;
+is_banned_conn_header(<<"transfer-encoding">>) -> true;
+is_banned_conn_header(<<"upgrade">>) -> true;
+is_banned_conn_header(_) -> false.
+
+%% RFC 9110 §5.6.2 `tchar` restricted to lowercase for HTTP/2 field names
+%% (RFC 9113 §8.2): lowercase ALPHA, DIGIT, and !#$%&'*+-.^_`|~
+is_lower_tchar(C) when C >= $a, C =< $z -> true;
+is_lower_tchar(C) when C >= $0, C =< $9 -> true;
+is_lower_tchar($-) -> true;
+is_lower_tchar($_) -> true;
+is_lower_tchar($.) -> true;
+is_lower_tchar($!) -> true;
+is_lower_tchar($#) -> true;
+is_lower_tchar($$) -> true;
+is_lower_tchar($%) -> true;
+is_lower_tchar($&) -> true;
+is_lower_tchar($') -> true;
+is_lower_tchar($*) -> true;
+is_lower_tchar($+) -> true;
+is_lower_tchar($^) -> true;
+is_lower_tchar($`) -> true;
+is_lower_tchar($|) -> true;
+is_lower_tchar($~) -> true;
+is_lower_tchar(_) -> false.
+
+%% RFC 9110 §5.6.2 `tchar` (case-insensitive token alphabet, used for
+%% RFC 8441 `:protocol`).
+is_tchar(C) when C >= $A, C =< $Z -> true;
+is_tchar(C) -> is_lower_tchar(C).
 
 %% Allowed bytes in a header field name: lowercase ALPHA, DIGIT, and
 %%   !#$%&'*+-.^_`|~
 valid_name_bytes(<<>>) -> true;
 valid_name_bytes(<<C, Rest/binary>>) ->
-    Ok = (C >= $a andalso C =< $z)
-         orelse (C >= $0 andalso C =< $9)
-         orelse lists:member(C, "!#$%&'*+-.^_`|~"),
-    Ok andalso valid_name_bytes(Rest).
+    case is_lower_tchar(C) of
+        true  -> valid_name_bytes(Rest);
+        false -> false
+    end.
 
-%% RFC 7230 §3.2.6 `token` — same alphabet as a header field name but
+%% RFC 9110 §5.6.2 `token` — same alphabet as a header field name but
 %% case-insensitive (uppercase also allowed). Used for RFC 8441 `:protocol`.
 valid_token(<<>>)       -> false;
 valid_token(Bin) when is_binary(Bin) -> valid_token_bytes(Bin);
@@ -146,212 +336,66 @@ valid_token(_)          -> false.
 
 valid_token_bytes(<<>>) -> true;
 valid_token_bytes(<<C, Rest/binary>>) ->
-    Ok = (C >= $a andalso C =< $z)
-         orelse (C >= $A andalso C =< $Z)
-         orelse (C >= $0 andalso C =< $9)
-         orelse lists:member(C, "!#$%&'*+-.^_`|~"),
-    Ok andalso valid_token_bytes(Rest).
+    case is_tchar(C) of
+        true  -> valid_token_bytes(Rest);
+        false -> false
+    end.
 
-%% A value is bad if empty-after-trimming is fine, but leading/trailing SP/HTAB
-%% or any NUL/CR/LF byte is forbidden.
+%% RFC 9113 §8.2.1: a field value must not contain NUL/CR/LF nor have leading
+%% or trailing SP/HTAB.
 bad_value(<<>>) -> false;
 bad_value(<<C, _/binary>>) when C =:= $\s; C =:= $\t -> true;
 bad_value(Bin) ->
-    Last = binary:last(Bin),
-    case Last of
+    case binary:last(Bin) of
         $\s -> true;
         $\t -> true;
         _ -> has_bad_value_byte(Bin)
     end.
 
+has_bad_value_byte(<<A, B, C, D, Rest/binary>>)
+  when A =/= 0, A =/= $\r, A =/= $\n,
+       B =/= 0, B =/= $\r, B =/= $\n,
+       C =/= 0, C =/= $\r, C =/= $\n,
+       D =/= 0, D =/= $\r, D =/= $\n ->
+    has_bad_value_byte(Rest);
+has_bad_value_byte(<<A, Rest/binary>>)
+  when A =/= 0, A =/= $\r, A =/= $\n ->
+    has_bad_value_byte(Rest);
 has_bad_value_byte(<<>>) -> false;
-has_bad_value_byte(<<0, _/binary>>) -> true;
-has_bad_value_byte(<<$\n, _/binary>>) -> true;
-has_bad_value_byte(<<$\r, _/binary>>) -> true;
-has_bad_value_byte(<<_, Rest/binary>>) -> has_bad_value_byte(Rest).
-
-%% RFC 7540 §8.1.2.2: reject connection-specific headers; TE only allowed with
-%% the exact value "trailers".
-check_connection_headers(Headers) ->
-    Banned = [<<"connection">>, <<"proxy-connection">>, <<"keep-alive">>,
-              <<"transfer-encoding">>, <<"upgrade">>, <<"host">>],
-    %% We only ban Host as duplicate-check target, not here — Host handled in check_authority_host.
-    BannedStrict = Banned -- [<<"host">>],
-    Bad = lists:any(
-        fun({Name, _}) -> lists:member(Name, BannedStrict) end, Headers),
-    case Bad of
-        true -> {error, protocol_error};
-        false -> check_te_header(Headers)
-    end.
-
-check_te_header(Headers) ->
-    case [V || {<<"te">>, V} <- Headers] of
-        [] -> ok;
-        [<<"trailers">>] -> ok;
-        _ -> {error, protocol_error}
-    end.
-
-check_request_specific(server, Headers) ->
-    Method = proplists:get_value(<<":method">>, Headers),
-    case Method of
-        undefined -> ok;  %% already caught in check_pseudo_set
-        <<"CONNECT">> ->
-            %% CONNECT has no :path/:scheme but :authority (no userinfo) still applies.
-            check_authority_host(Headers);
-        _ ->
-            case check_path(Headers) of
-                ok -> check_authority_host(Headers);
-                Err -> Err
-            end
-    end;
-check_request_specific(client, _Headers) ->
-    ok.
-
-check_path(Headers) ->
-    case proplists:get_value(<<":path">>, Headers) of
-        undefined -> ok;  %% already caught
-        <<>> -> {error, protocol_error};
-        Path ->
-            case proplists:get_value(<<":scheme">>, Headers) of
-                undefined -> ok;
-                Scheme when Scheme =:= <<"http">>; Scheme =:= <<"https">> ->
-                    Method = proplists:get_value(<<":method">>, Headers),
-                    case {binary_part(Path, 0, 1), Method, Path} of
-                        {<<"/">>, _, _} -> ok;
-                        {<<"*">>, <<"OPTIONS">>, <<"*">>} -> ok;
-                        _ -> {error, protocol_error}
-                    end;
-                _ -> ok
-            end
-    end.
-
-check_authority_host(Headers) ->
-    case proplists:get_value(<<":authority">>, Headers) of
-        undefined -> ok;
-        Authority ->
-            %% RFC 9113 §8.3.1: `:authority` MUST NOT include the deprecated
-            %% userinfo subcomponent for http/https schemes.
-            case binary:match(Authority, <<"@">>) of
-                nomatch -> check_host_consistency(Authority, Headers);
-                _       -> {error, protocol_error}
-            end
-    end.
-
-check_host_consistency(Authority, Headers) ->
-    case proplists:get_value(<<"host">>, Headers) of
-        undefined -> ok;
-        Host ->
-            case string:equal(Authority, Host, true) of
-                true  -> ok;
-                false -> {error, protocol_error}
-            end
-    end.
-
-check_pseudo_order(Headers) ->
-    check_pseudo_order(Headers, pseudo).
-
-check_pseudo_order([], _) -> ok;
-check_pseudo_order([{<<$:, _/binary>>, _} | Rest], pseudo) ->
-    check_pseudo_order(Rest, pseudo);
-check_pseudo_order([{<<$:, _/binary>>, _} | _], regular) ->
-    {error, protocol_error};
-check_pseudo_order([{_, _} | Rest], _) ->
-    check_pseudo_order(Rest, regular).
-
-check_pseudo_set(server, Headers) ->
-    Pseudos = [N || {<<$:, _/binary>> = N, _} <- Headers],
-    Uniq = lists:usort(Pseudos),
-    case length(Pseudos) =:= length(Uniq) of
-        false -> {error, protocol_error};
-        true ->
-            %% RFC 8441 §4: `:protocol` is allowed only with method CONNECT.
-            Allowed = [<<":method">>, <<":scheme">>, <<":path">>, <<":authority">>,
-                       <<":protocol">>],
-            case [N || N <- Pseudos, not lists:member(N, Allowed)] of
-                [] ->
-                    Method = proplists:get_value(<<":method">>, Headers),
-                    Protocol = proplists:get_value(<<":protocol">>, Headers),
-                    case {Method, Protocol} of
-                        {undefined, _} -> {error, protocol_error};
-                        {_, undefined} when Method =:= <<"CONNECT">> ->
-                            %% Vanilla CONNECT (RFC 7540 §8.3): `:authority`
-                            %% required, `:scheme`/`:path` MUST be omitted.
-                            HasScheme = proplists:is_defined(<<":scheme">>, Headers),
-                            HasPath   = proplists:is_defined(<<":path">>, Headers),
-                            case {proplists:get_value(<<":authority">>, Headers),
-                                  HasScheme, HasPath} of
-                                {undefined, _, _} -> {error, protocol_error};
-                                {_, true, _} -> {error, protocol_error};
-                                {_, _, true} -> {error, protocol_error};
-                                _ -> ok
-                            end;
-                        {<<"CONNECT">>, _} ->
-                            %% Extended CONNECT (RFC 8441 §4): `:method=CONNECT`
-                            %% plus `:protocol` (RFC 7230 token), `:scheme`,
-                            %% `:path`, `:authority` all REQUIRED.
-                            case valid_token(Protocol) of
-                                false -> {error, protocol_error};
-                                true ->
-                            case {proplists:get_value(<<":scheme">>, Headers),
-                                  proplists:get_value(<<":path">>, Headers),
-                                  proplists:get_value(<<":authority">>, Headers)} of
-                                {undefined, _, _} -> {error, protocol_error};
-                                {_, undefined, _} -> {error, protocol_error};
-                                {_, <<>>, _} -> {error, protocol_error};
-                                {_, _, undefined} -> {error, protocol_error};
-                                _ -> ok
-                            end
-                            end;
-                        {_, P} when P =/= undefined ->
-                            %% `:protocol` without method CONNECT is malformed.
-                            {error, protocol_error};
-                        _ ->
-                            case {proplists:get_value(<<":scheme">>, Headers),
-                                  proplists:get_value(<<":path">>, Headers)} of
-                                {undefined, _} -> {error, protocol_error};
-                                {_, undefined} -> {error, protocol_error};
-                                {_, <<>>} -> {error, protocol_error};
-                                _ -> ok
-                            end
-                    end;
-                _Unknown ->
-                    {error, protocol_error}
-            end
-    end;
-check_pseudo_set(client, Headers) ->
-    Pseudos = [N || {<<$:, _/binary>> = N, _} <- Headers],
-    Uniq = lists:usort(Pseudos),
-    case length(Pseudos) =:= length(Uniq) of
-        false -> {error, protocol_error};
-        true ->
-            case [N || N <- Pseudos, N =/= <<":status">>] of
-                [] ->
-                    case proplists:get_value(<<":status">>, Headers) of
-                        undefined -> {error, protocol_error};
-                        _ -> ok
-                    end;
-                _Unknown ->
-                    {error, protocol_error}
-            end
-    end.
+has_bad_value_byte(_) -> true.
 
 extract_request_headers(Headers) ->
-    Method = proplists:get_value(<<":method">>, Headers, <<"GET">>),
-    Path = proplists:get_value(<<":path">>, Headers, <<"/">>),
-    %% Strip pseudo-headers from the user-visible list, except `:protocol`
-    %% (RFC 8441), `:authority` and `:scheme`. Adapters need these to
-    %% reconstruct the request authority/scheme for virtual hosting and
-    %% reverse-proxy use; a compliant client may send `:authority` without a
-    %% `host` header, so it is not always recoverable otherwise. Consumers
-    %% that forward or reflect the header list MUST strip these pseudo-headers
-    %% first. `:method` and `:path` are already exposed as separate fields.
-    OtherHeaders = lists:filter(
-        fun({<<":protocol">>, _}) -> true;
-           ({<<":authority">>, _}) -> true;
-           ({<<":scheme">>, _})    -> true;
-           ({Name, _})             -> not is_pseudo_header(Name)
-        end, Headers),
-    {Method, Path, OtherHeaders}.
+    extract_request_headers(Headers, undefined, undefined, []).
+
+extract_request_headers([], Method0, Path0, Acc) ->
+    Method = case Method0 of undefined -> <<"GET">>; M -> M end,
+    Path = case Path0 of undefined -> <<"/">>; P -> P end,
+    {Method, Path, lists:reverse(Acc)};
+extract_request_headers([{<<":method">>, V} | Rest], undefined, Path, Acc) ->
+    extract_request_headers(Rest, V, Path, Acc);
+extract_request_headers([{<<":method">>, _} | Rest], Method, Path, Acc) ->
+    extract_request_headers(Rest, Method, Path, Acc);
+extract_request_headers([{<<":path">>, V} | Rest], Method, undefined, Acc) ->
+    extract_request_headers(Rest, Method, V, Acc);
+extract_request_headers([{<<":path">>, _} | Rest], Method, Path, Acc) ->
+    extract_request_headers(Rest, Method, Path, Acc);
+%% Strip pseudo-headers from the user-visible list, except `:protocol`
+%% (RFC 8441), `:authority` and `:scheme`. Adapters need these to
+%% reconstruct the request authority/scheme for virtual hosting and
+%% reverse-proxy use; a compliant client may send `:authority` without a
+%% `host` header, so it is not always recoverable otherwise. Consumers
+%% that forward or reflect the header list MUST strip these pseudo-headers
+%% first. `:method` and `:path` are already exposed as separate fields.
+extract_request_headers([{<<":protocol">>, _} = H | Rest], Method, Path, Acc) ->
+    extract_request_headers(Rest, Method, Path, [H | Acc]);
+extract_request_headers([{<<":authority">>, _} = H | Rest], Method, Path, Acc) ->
+    extract_request_headers(Rest, Method, Path, [H | Acc]);
+extract_request_headers([{<<":scheme">>, _} = H | Rest], Method, Path, Acc) ->
+    extract_request_headers(Rest, Method, Path, [H | Acc]);
+extract_request_headers([{<<$:, _/binary>>, _} | Rest], Method, Path, Acc) ->
+    extract_request_headers(Rest, Method, Path, Acc);
+extract_request_headers([H | Rest], Method, Path, Acc) ->
+    extract_request_headers(Rest, Method, Path, [H | Acc]).
 
 %% RFC 9113 §8.3.2: :status MUST be present on a response HEADERS, exactly
 %% three ASCII digits in the range 100..599. Anything else is a malformed
@@ -369,9 +413,11 @@ parse_status(Headers) ->
 %% RFC 9113 §6.5.2 / RFC 7541 §4.1: per-header overhead is 32 bytes plus the
 %% name and value octets. Returns the advisory "header list size" sum.
 header_list_size(Headers) ->
-    lists:foldl(fun({N, V}, Acc) ->
-        Acc + 32 + byte_size(N) + byte_size(V)
-    end, 0, Headers).
+    header_list_size(Headers, 0).
+
+header_list_size([], Acc) -> Acc;
+header_list_size([{N, V} | Rest], Acc) ->
+    header_list_size(Rest, Acc + 32 + byte_size(N) + byte_size(V)).
 
 %% RFC 9113 §8.1.1, §8.2: validate every outbound header block.
 %% The existing Mode parameter of validate_initial_headers refers to the
@@ -401,7 +447,7 @@ outbound_response_headers(Status, Headers) when Status < 200; Status =:= 204 ->
 outbound_response_headers(_Status, Headers) ->
     Headers.
 
-%% RFC 7540 §8.3: forbidden on a 2xx CONNECT response.
+%% RFC 9113 §8.5: forbidden on a 2xx CONNECT response.
 has_banned_tunnel_header(Headers) ->
     lists:any(fun({Name, _}) ->
         Name =:= <<"content-length">> orelse Name =:= <<"transfer-encoding">>
@@ -441,15 +487,164 @@ parse_content_length_test_() ->
 
 header_value_validation_test_() ->
     [?_assertEqual({error, protocol_error},
-                   check_lowercase_names([{<<"x">>, <<"a", 0, "b">>}])),
+                   validate_trailers([{<<"x">>, <<"a", 0, "b">>}], true)),
      ?_assertEqual({error, protocol_error},
-                   check_lowercase_names([{<<"x">>, <<"a\nb">>}])),
+                   validate_trailers([{<<"x">>, <<"a\nb">>}], true)),
      ?_assertEqual({error, protocol_error},
-                   check_lowercase_names([{<<"x">>, <<"a\rb">>}])),
+                   validate_trailers([{<<"x">>, <<"a\rb">>}], true)),
      ?_assertEqual({error, protocol_error},
-                   check_lowercase_names([{<<>>, <<"v">>}])),
+                   validate_trailers([{<<"x">>, <<" lead">>}], true)),
+     ?_assertEqual({error, protocol_error},
+                   validate_trailers([{<<"x">>, <<"trail ">>}], true)),
+     ?_assertEqual({error, protocol_error},
+                   validate_trailers([{<<"x">>, <<"\tlead">>}], true)),
+     ?_assertEqual({error, protocol_error},
+                   validate_trailers([{<<"x">>, <<"trail\t">>}], true)),
+     ?_assertEqual({error, protocol_error},
+                   validate_trailers([{<<>>, <<"v">>}], true)),
      ?_assertEqual(ok,
-                   check_lowercase_names([{<<"x">>, <<"ok">>}]))].
+                   validate_trailers([{<<"x">>, <<"ok">>}], true))] ++
+    %% Bad bytes (NUL, CR, LF) caught at every byte offset across 4-byte chunks
+    [?_assertEqual({error, protocol_error},
+                   validate_trailers(
+                       [{<<"x">>, <<(binary:copy(<<"a">>, Offset))/binary, Bad, "z">>}],
+                       true))
+     || Offset <- lists:seq(0, 7), Bad <- [0, $\r, $\n]].
+
+%% Exhaustively verify is_lower_tchar/1 and is_tchar/1 across all 256 byte
+%% values against RFC 9110 §5.6.2.
+tchar_exhaustive_test_() ->
+    Special = "!#$%&'*+-.^_`|~",
+    RefLower = fun(C) ->
+        (C >= $a andalso C =< $z)
+        orelse (C >= $0 andalso C =< $9)
+        orelse lists:member(C, Special)
+    end,
+    RefToken = fun(C) ->
+        (C >= $A andalso C =< $Z) orelse RefLower(C)
+    end,
+    [?_assertEqual(RefLower(C), is_lower_tchar(C)) || C <- lists:seq(0, 255)] ++
+    [?_assertEqual(RefToken(C), is_tchar(C)) || C <- lists:seq(0, 255)].
+
+validate_initial_headers_request_test_() ->
+    Base = [{<<":method">>, <<"GET">>},
+            {<<":scheme">>, <<"https">>},
+            {<<":authority">>, <<"example.com">>},
+            {<<":path">>, <<"/">>}],
+    [?_assertEqual(ok, validate_initial_headers(server, Base)),
+     %% Pseudo after regular
+     ?_assertEqual({error, protocol_error},
+                   validate_initial_headers(server,
+                       [{<<"x">>, <<"1">>} | Base])),
+     %% Duplicate pseudos
+     ?_assertEqual({error, protocol_error},
+                   validate_initial_headers(server,
+                       [{<<":method">>, <<"GET">>} | Base])),
+     ?_assertEqual({error, protocol_error},
+                   validate_initial_headers(server,
+                       [{<<":path">>, <<"/a">>} | Base])),
+     %% Unknown pseudo
+     ?_assertEqual({error, protocol_error},
+                   validate_initial_headers(server,
+                       [{<<":status">>, <<"200">>} | Base])),
+     ?_assertEqual({error, protocol_error},
+                   validate_initial_headers(server,
+                       [{<<":">>, <<"x">>} | Base])),
+     %% Uppercase and invalid name chars
+     ?_assertEqual({error, protocol_error},
+                   validate_initial_headers(server,
+                       Base ++ [{<<"X-Test">>, <<"1">>}])),
+     ?_assertEqual({error, protocol_error},
+                   validate_initial_headers(server,
+                       Base ++ [{<<"a:b">>, <<"1">>}])),
+     %% Connection-specific headers
+     ?_assertEqual({error, protocol_error},
+                   validate_initial_headers(server,
+                       Base ++ [{<<"connection">>, <<"keep-alive">>}])),
+     ?_assertEqual({error, protocol_error},
+                   validate_initial_headers(server,
+                       Base ++ [{<<"proxy-connection">>, <<"keep-alive">>}])),
+     ?_assertEqual({error, protocol_error},
+                   validate_initial_headers(server,
+                       Base ++ [{<<"keep-alive">>, <<"timeout=5">>}])),
+     ?_assertEqual({error, protocol_error},
+                   validate_initial_headers(server,
+                       Base ++ [{<<"transfer-encoding">>, <<"chunked">>}])),
+     ?_assertEqual({error, protocol_error},
+                   validate_initial_headers(server,
+                       Base ++ [{<<"upgrade">>, <<"h2c">>}])),
+     %% TE header rules
+     ?_assertEqual(ok,
+                   validate_initial_headers(server,
+                       Base ++ [{<<"te">>, <<"trailers">>}])),
+     ?_assertEqual({error, protocol_error},
+                   validate_initial_headers(server,
+                       Base ++ [{<<"te">>, <<"gzip">>}])),
+     ?_assertEqual({error, protocol_error},
+                   validate_initial_headers(server,
+                       Base ++ [{<<"te">>, <<"trailers">>}, {<<"te">>, <<"trailers">>}])),
+     %% Authority vs Host & userinfo
+     ?_assertEqual(ok,
+                   validate_initial_headers(server,
+                       Base ++ [{<<"host">>, <<"EXAMPLE.COM">>}])),
+     ?_assertEqual({error, protocol_error},
+                   validate_initial_headers(server,
+                       Base ++ [{<<"host">>, <<"other.com">>}])),
+     ?_assertEqual({error, protocol_error},
+                   validate_initial_headers(server,
+                       [{<<":method">>, <<"GET">>}, {<<":scheme">>, <<"https">>},
+                        {<<":authority">>, <<"user@example.com">>}, {<<":path">>, <<"/">>}])),
+     %% OPTIONS * vs GET *
+     ?_assertEqual(ok,
+                   validate_initial_headers(server,
+                       [{<<":method">>, <<"OPTIONS">>}, {<<":scheme">>, <<"https">>},
+                        {<<":path">>, <<"*">>}])),
+     ?_assertEqual({error, protocol_error},
+                   validate_initial_headers(server,
+                       [{<<":method">>, <<"GET">>}, {<<":scheme">>, <<"https">>},
+                        {<<":path">>, <<"*">>}])),
+     %% Vanilla CONNECT and Extended CONNECT
+     ?_assertEqual(ok,
+                   validate_initial_headers(server,
+                       [{<<":method">>, <<"CONNECT">>}, {<<":authority">>, <<"example.com:443">>}])),
+     ?_assertEqual({error, protocol_error},
+                   validate_initial_headers(server,
+                       [{<<":method">>, <<"CONNECT">>}, {<<":scheme">>, <<"https">>},
+                        {<<":authority">>, <<"example.com:443">>}])),
+     ?_assertEqual(ok,
+                   validate_initial_headers(server,
+                       [{<<":method">>, <<"CONNECT">>}, {<<":protocol">>, <<"WebSocket">>},
+                        {<<":scheme">>, <<"https">>}, {<<":path">>, <<"/ws">>},
+                        {<<":authority">>, <<"example.com:443">>}])),
+     ?_assertEqual({error, protocol_error},
+                   validate_initial_headers(server,
+                       [{<<":method">>, <<"CONNECT">>}, {<<":protocol">>, <<"bad proto">>},
+                        {<<":scheme">>, <<"https">>}, {<<":path">>, <<"/ws">>},
+                        {<<":authority">>, <<"example.com:443">>}])),
+     ?_assertEqual({error, protocol_error},
+                   validate_initial_headers(server,
+                       [{<<":protocol">>, <<"websocket">>} | Base]))].
+
+validate_initial_headers_response_and_trailers_test_() ->
+    [?_assertEqual(ok, validate_initial_headers(client, [{<<":status">>, <<"200">>},
+                                                         {<<"content-type">>, <<"text/plain">>}])),
+     ?_assertEqual({error, protocol_error},
+                   validate_initial_headers(client, [{<<"content-type">>, <<"text/plain">>}])),
+     ?_assertEqual({error, protocol_error},
+                   validate_initial_headers(client, [{<<":status">>, <<"200">>},
+                                                     {<<":status">>, <<"200">>}])),
+     ?_assertEqual({error, protocol_error},
+                   validate_initial_headers(client, [{<<"x">>, <<"1">>},
+                                                     {<<":status">>, <<"200">>}])),
+     ?_assertEqual({error, protocol_error},
+                   validate_initial_headers(client, [{<<":status">>, <<"200">>},
+                                                     {<<"connection">>, <<"close">>}])),
+     ?_assertEqual({error, protocol_error},
+                   validate_trailers([{<<"x-ok">>, <<"1">>}], false)),
+     ?_assertEqual({error, protocol_error},
+                   validate_trailers([{<<":status">>, <<"200">>}], true)),
+     ?_assertEqual(ok,
+                   validate_trailers([{<<"grpc-status">>, <<"0">>}], true))].
 
 extract_request_headers_test_() ->
     Req = [{<<":method">>, <<"GET">>},
