@@ -48,6 +48,15 @@ roundtrip(Transport, Mode) ->
 coalesced_write_count_test_() ->
     {timeout, 30, fun write_count/0}.
 
+respond_over_window_coalesced_test_() ->
+    {timeout, 30, fun respond_over_window_coalesced/0}.
+
+concurrent_over_window_send_queue_test_() ->
+    {timeout, 30, fun concurrent_over_window_send_queue/0}.
+
+consume_half_closed_remote_no_window_update_test_() ->
+    {timeout, 30, fun consume_half_closed_remote_no_wu/0}.
+
 write_count() ->
     {ok, _} = application:ensure_all_started(h2),
     TestPid = self(),
@@ -81,6 +90,140 @@ write_count() ->
     ?assertEqual(4, count_data_frames(hd(DataWrites))),
     _ = h2:close(Client),
     ok = h2:stop_server(Server).
+
+%% A 100 KiB response sent via h2:respond/5 against default 65,535-byte
+%% windows must coalesce HEADERS + the first 65,535 bytes of DATA into a
+%% single socket write (no fallback to separate HEADERS + DATA calls), then
+%% drain the remainder cleanly on WINDOW_UPDATE.
+respond_over_window_coalesced() ->
+    {ok, _} = application:ensure_all_started(h2),
+    TestPid = self(),
+    Body = crypto:strong_rand_bytes(?BIG),
+    Hdrs = [{<<"content-type">>, <<"application/octet-stream">>}],
+    Handler = fun(Conn, Sid, _M, _P, _H) ->
+        TestPid ! {server_conn, Conn, self()},
+        receive go -> ok after 5000 -> ok end,
+        ok = h2:respond(Conn, Sid, 200, Hdrs, Body)
+    end,
+    {Server, Port} = start_server(tcp, Handler),
+    {ok, Client} = connect(tcp, Port),
+    ok = h2:wait_connected(Client),
+    {ok, Sid} = h2:request(Client, <<"GET">>, <<"/">>, [{<<"host">>, authority(Port)}]),
+    {ServerConn, HandlerPid} =
+        receive {server_conn, C, HP} -> {C, HP} after 5000 -> error(no_server_conn) end,
+    1 = erlang:trace(ServerConn, true, [call]),
+    erlang:trace_pattern({h2_connection, sock_send, 2}, true, [local]),
+    HandlerPid ! go,
+    {Got, WritesRev} = collect_writes(Client, Sid, ServerConn, <<>>, []),
+    erlang:trace(ServerConn, false, [call]),
+    erlang:trace_pattern({h2_connection, sock_send, 2}, false, [local]),
+    ?assertEqual(Body, Got),
+    Writes = lists:reverse(WritesRev),
+    %% The first response write must carry BOTH the HEADERS frame (type 1)
+    %% AND the first window's DATA frames (type 0) in a single sock_send.
+    [FirstRespWrite | _] = [W || W <- Writes, has_frame_type(1, W)],
+    ?assert(count_data_frames(FirstRespWrite) >= 4),
+    ?assertEqual(ok, h2_connection:verify_stream_counts(ServerConn)),
+    _ = h2:close(Client),
+    ok = h2:stop_server(Server).
+
+%% Eight concurrent 100 KiB streams over default 65,535-byte windows all
+%% complete byte-for-byte via the FIFO send_queue, leaving stream counts exact.
+concurrent_over_window_send_queue() ->
+    {ok, _} = application:ensure_all_started(h2),
+    TestPid = self(),
+    Ref = make_ref(),
+    Body = crypto:strong_rand_bytes(?BIG),
+    Hdrs = [{<<"content-type">>, <<"application/octet-stream">>}],
+    Handler = fun(Conn, Sid, _M, _P, _H) ->
+        case Sid of
+            1 -> TestPid ! {server_conn, Ref, Conn};
+            _ -> ok
+        end,
+        ok = h2:respond(Conn, Sid, 200, Hdrs, Body)
+    end,
+    {Server, Port} = start_server(tcp, Handler),
+    {ok, Client} = connect(tcp, Port),
+    ok = h2:wait_connected(Client),
+    Host = [{<<"host">>, authority(Port)}],
+    Sids = [begin {ok, S} = h2:request(Client, <<"GET">>, <<"/">>, Host), S end
+            || _ <- lists:seq(1, 8)],
+    ServerConn = receive {server_conn, Ref, C} -> C after 5000 -> error(no_server_conn) end,
+    Bodies = collect_many(Client, maps:from_list([{S, <<>>} || S <- Sids]), #{}),
+    lists:foreach(fun(S) ->
+        ?assertEqual(Body, maps:get(S, Bodies))
+    end, Sids),
+    ?assertEqual(ok, h2_connection:verify_stream_counts(ServerConn)),
+    _ = h2:close(Client),
+    ok = h2:stop_server(Server).
+
+%% Calling consume/3 after the peer already sent END_STREAM (half_closed_remote)
+%% must return ok without writing a dead stream-level WINDOW_UPDATE frame.
+consume_half_closed_remote_no_wu() ->
+    {ok, _} = application:ensure_all_started(h2),
+    TestPid = self(),
+    Handler = fun(Conn, Sid, <<"POST">>, _P, _H) ->
+        ok = h2:set_stream_handler(Conn, Sid, self(), #{flow_control => manual}),
+        TestPid ! {registered, Sid},
+        Chunk = receive
+            {h2, Conn, {data, Sid, D, true}} -> D
+        after 5000 -> error(no_post_data)
+        end,
+        TestPid ! {before_consume, Conn, self()},
+        receive go_consume -> ok after 5000 -> ok end,
+        ok = h2:consume(Conn, Sid, byte_size(Chunk)),
+        TestPid ! after_consume,
+        ok = h2:respond(Conn, Sid, 200, [], Chunk)
+    end,
+    {Server, Port} = start_server(tcp, Handler),
+    {ok, Client} = connect(tcp, Port),
+    ok = h2:wait_connected(Client),
+    Payload = <<"hello world">>,
+    %% Open stream without END_STREAM so handler enables manual flow control
+    %% before the DATA frame arrives (making unacked = byte_size(Payload) > 0).
+    {ok, Sid} = h2:request(Client,
+                           [{<<":method">>, <<"POST">>},
+                            {<<":scheme">>, <<"http">>},
+                            {<<":authority">>, authority(Port)},
+                            {<<":path">>, <<"/echo">>}],
+                           #{end_stream => false}),
+    receive {registered, Sid} -> ok after 5000 -> error(no_registered) end,
+    ok = h2:send_data(Client, Sid, Payload, true),
+    {ServerConn, HP} = receive {before_consume, C, P} -> {C, P}
+                       after 5000 -> error(no_before_consume) end,
+    1 = erlang:trace(ServerConn, true, [call]),
+    erlang:trace_pattern({h2_connection, sock_send, 2}, true, [local]),
+    HP ! go_consume,
+    receive after_consume -> ok after 5000 -> error(no_after_consume) end,
+    ConsumeWrites = drain_traces(ServerConn, []),
+    erlang:trace(ServerConn, false, [call]),
+    erlang:trace_pattern({h2_connection, sock_send, 2}, false, [local]),
+    %% Zero WINDOW_UPDATE frames (type 8) emitted for the already-ended stream.
+    StreamWUs = [W || W <- ConsumeWrites, has_frame_type(8, W)],
+    ?assertEqual([], StreamWUs),
+    ?assertEqual(Payload, collect_body(Client, Sid, <<>>)),
+    _ = h2:close(Client),
+    ok = h2:stop_server(Server).
+
+collect_many(_Client, Pending, Done) when map_size(Pending) =:= 0 ->
+    Done;
+collect_many(Client, Pending, Done) ->
+    receive
+        {h2, Client, {data, Sid, Data, true}} ->
+            Prev = maps:get(Sid, Pending),
+            collect_many(Client, maps:remove(Sid, Pending),
+                         Done#{Sid => <<Prev/binary, Data/binary>>});
+        {h2, Client, {data, Sid, Data, false}} ->
+            Prev = maps:get(Sid, Pending),
+            collect_many(Client, Pending#{Sid := <<Prev/binary, Data/binary>>}, Done);
+        {h2, Client, _Other} ->
+            collect_many(Client, Pending, Done)
+    after 15000 ->
+        error({timeout_many, maps:keys(Pending)})
+    end.
+
+has_frame_type(Type, Bin) ->
+    lists:any(fun({T, _, _}) -> T =:= Type end, frames(Bin)).
 
 %% ---- helpers ----
 
