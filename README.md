@@ -16,7 +16,7 @@ Add to `rebar.config`:
 
 ```erlang
 {deps, [
-    {h2, "0.21.2", {git, "https://github.com/benoitc/erlang_h2.git", {tag, "0.21.2"}}}
+    {h2, "0.22.0", {git, "https://github.com/benoitc/erlang_h2.git", {tag, "0.22.0"}}}
 ]}.
 ```
 
