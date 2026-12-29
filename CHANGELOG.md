@@ -2,6 +2,31 @@
 
 All notable changes to `h2` are documented here. This project follows [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Added
+
+- Server handlers can now accept a sixth argument with cached peer address and
+  client certificate information read once when the connection starts, avoiding
+  per-request lookups.
+- Servers now accept opt-in dispatch and receive options: inline handler
+  execution (avoiding an extra process per request when an embedder spawns its
+  own worker), connection-wide manual receive flow control from the first byte
+  of each stream, and a default stream-event receiver process.
+
+### Changed
+
+- Server listen sockets now enable TCP no-delay by default on both TLS and
+  cleartext listeners (still overridable via TLS socket options), paired with
+  non-blocking outbound response and flow-control batching across streams so
+  both single-stream latency and multiplexed throughput improve.
+- Peer addresses are read once when a connection starts and served from cache,
+  returning closed once the connection is gone.
+- Header validation, large-response coalescing, and flow-control draining now
+  avoid redundant traversals and allocations, drain buffered streams fairly in
+  first-in first-out order, and skip stream window updates for streams whose
+  peer has already ended sending.
+
 ## [0.20.0] - 2026-12-13
 
 ### Added

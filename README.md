@@ -174,7 +174,12 @@ Options to `h2:start_server/2,3`:
 #{cert                    := binary() | string(),
   key                     := binary() | string(),
   cacerts                 => [binary()],
-  handler                 := fun((Conn, StreamId, Method, Path, Headers) -> any()),
+  handler                 := fun((Conn, StreamId, Method, Path, Headers) -> any())
+                           | fun((Conn, StreamId, Method, Path, Headers, ConnInfo) -> any())
+                           | module(),
+  handler_mode            => spawn | inline,      %% default: spawn
+  flow_control            => auto | manual,       %% default: auto (connection-wide)
+  stream_handler          => pid(),               %% default stream-event receiver
   settings                => h2_settings:settings(),
   acceptors               => pos_integer(),       %% default: schedulers
   backlog                 => pos_integer(),       %% listen queue, default: 1024
@@ -183,7 +188,9 @@ Options to `h2:start_server/2,3`:
   enable_connect_protocol => boolean()}           %% RFC 8441, default: false
 ```
 
-A module handler (`handler => {Mod, Args}`) is also supported; `Mod:handle_request/5` receives the same arguments.
+A 6-arity handler (`fun/6` or `Mod:handle_request/6`) receives `ConnInfo = #{peer := Peer, peercert := PeerCert}` cached once when the connection starts, avoiding per-request `h2:peername/1` and `h2:peercert/1` calls. `handler_mode => inline` runs the handler inside the server connection loop without spawning an extra process per request (for embedders that spawn their own worker). Connection-level `flow_control => manual` applies manual receive flow control from the first byte of every stream, and `stream_handler => Pid` routes per-stream events directly without a per-request `set_stream_handler/4` call. Listen sockets enable `TCP_NODELAY` by default (override with `ssl_opts => [{nodelay, false}]`).
+
+A module handler (`handler => Mod`) is also supported; `Mod:handle_request/6` or `Mod:handle_request/5` receives the same arguments.
 
 The `Headers` argument is the request header list with pseudo-headers stripped, except `:authority`, `:scheme`, and `:protocol`, which are kept so adapters can reconstruct the request authority/scheme (a compliant client may send `:authority` and no `host` header) and read the Extended CONNECT token. `:method` and `:path` are already passed as the separate `Method`/`Path` arguments. Read what you need and strip these pseudo-headers before exposing the list as ordinary application headers:
 
@@ -454,7 +461,7 @@ init(Ref, _Transport, Opts) ->
     receive {'DOWN', MRef, process, Conn, _} -> ok end.
 ```
 
-`Opts` is the same map `h2:start_server/2` takes. `serve_socket/2` reads `handler` and the connection options from it (`settings`, `enable_connect_protocol`, `connection_window_size`, `notify_peer_settings`, `max_body_size`, `goaway_timeout`); the listener keys are ignored.
+`Opts` is the same map `h2:start_server/2` takes. `serve_socket/2` reads `handler`, `handler_mode`, and the connection options from it (`settings`, `enable_connect_protocol`, `connection_window_size`, `notify_peer_settings`, `max_body_size`, `goaway_timeout`, `flow_control`, `stream_handler`); the listener keys are ignored.
 
 Wire it up:
 
