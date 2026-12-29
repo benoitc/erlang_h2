@@ -8,24 +8,51 @@ All notable changes to `h2` are documented here. This project follows [Semantic 
 
 - Server handlers can now accept a sixth argument with cached peer address and
   client certificate information read once when the connection starts, avoiding
-  per-request lookups.
-- Servers now accept opt-in dispatch and receive options: inline handler
-  execution (avoiding an extra process per request when an embedder spawns its
-  own worker), connection-wide manual receive flow control from the first byte
-  of each stream, and a default stream-event receiver process.
+  per-request lookups (module handlers prefer `handle_request/6` over
+  `handle_request/5`).
+- Servers now accept opt-in dispatch and receive options: `handler_mode => inline`
+  (runs the handler directly in the server connection owner loop without
+  spawning an extra process per request; inline handlers must not block),
+  connection-wide `flow_control => manual` from the first byte of each stream,
+  and a default `stream_handler => Pid` receiver (overridable per stream with
+  `h2:set_stream_handler/3,4`).
 
 ### Changed
 
-- Server listen sockets now enable TCP no-delay by default on both TLS and
-  cleartext listeners (still overridable via TLS socket options), paired with
-  non-blocking outbound response and flow-control batching across streams so
-  both single-stream latency and multiplexed throughput improve.
+- Built-in server listen sockets now enable `TCP_NODELAY` (`{nodelay, true}`) by
+  default on both TLS and cleartext listeners (overridable on TLS listeners via
+  `ssl_opts => [{nodelay, false}]`), paired with strict-FIFO outbound response
+  batching (bounded by 64 responses and a 64 KiB exact wire-byte budget) and
+  bounded flow-control batching across streams so both single-stream latency
+  and multiplexed throughput improve without reordering state-machine events.
 - Peer addresses are read once when a connection starts and served from cache,
-  returning closed once the connection is gone.
+  returning `{error, closed}` once the connection is gone.
 - Header validation, large-response coalescing, and flow-control draining now
-  avoid redundant traversals and allocations, drain buffered streams fairly in
-  first-in first-out order, and skip stream window updates for streams whose
-  peer has already ended sending.
+  avoid redundant traversals and allocations, maintain a bounded FIFO outbound
+  send queue with no stale entries, and skip stream-level window updates for
+  streams whose peer has already ended sending.
+
+### Fixed
+
+- Outbound flush and response batches no longer close streams or report `ok` to
+  blocking `h2:send_data/5` callers before transport writes succeed; transport
+  write failures (including deferred trailers) stop the connection and fail all
+  affected callers and parked waiters cleanly.
+- Closing, cancelling, or resetting a stream now clears deferred trailers and
+  guards deferred DATA/trailer drains against closed streams (RFC 9113 §5.1,
+  §6.4).
+- Sending a second final response on an open or half-closed stream is now
+  rejected with `{error, final_response_sent}` on both `h2:send_response/4,5`
+  and `h2:respond/5` without mutating pending body data, windows, or HPACK
+  state (RFC 9113 §8.1).
+- Manual receive flow control now accounts for discarded DATA frame padding
+  internally (RFC 9113 §6.1, §6.9) so padding cannot permanently leak stream
+  receive credit or deadlock padding-only streams while preserving backpressure
+  over unconsumed application bytes.
+- `Content-Length` now requires strict ASCII decimal digits (`1*DIGIT`,
+  RFC 9110 §8.6), rejecting signed values such as `+1` on both inbound and
+  outbound requests and responses, and duplicate or conflicting `Host` request
+  headers are now rejected (RFC 9110 §5.2, §7.2; RFC 9113 §8.3.1).
 
 ## [0.20.0] - 2026-12-13
 

@@ -178,18 +178,22 @@
     handler := fun((connection(), stream_id(), binary(), binary(), headers()) -> any())
              | fun((connection(), stream_id(), binary(), binary(), headers(), conn_info()) -> any())
              | module(),
-    %% How the server connection loop invokes `handler'. `spawn' (default)
-    %% runs each request in a new process; `inline' invokes the handler
-    %% directly in the connection loop (for embedders that spawn their own
-    %% worker and want to avoid double-spawning).
+    %% How the server connection owner loop invokes `handler'. `spawn'
+    %% (default) runs each request in a new unlinked process; `inline' invokes
+    %% the handler directly in the owner loop without spawning an extra process
+    %% (must not block, or request dispatch, peer_settings, and goaway handling
+    %% on that connection will stall).
     handler_mode => spawn | inline,
     %% Default receive-side flow-control mode for accepted server streams.
     %% `auto' (default) auto-replenishes stream windows; `manual' gates
-    %% stream WINDOW_UPDATE on `consume/3' from the moment a stream opens.
+    %% stream WINDOW_UPDATE on `consume/3' from the moment a stream opens
+    %% (discarded DATA padding is accounted for internally).
     flow_control => auto | manual,
     %% Optional default receiver pid for server stream events (`data',
-    %% `trailers', `stream_reset') when no per-stream handler is registered.
-    %% When omitted, server stream events buffer until `set_stream_handler/3,4'.
+    %% `trailers', `stream_reset') when no per-stream handler is registered,
+    %% plus connection-wide `goaway' and `closed' events. Overridable per
+    %% stream via `set_stream_handler/3,4'. When omitted, server stream events
+    %% buffer until `set_stream_handler/3,4'.
     stream_handler => pid(),
     settings => h2_settings:settings(),
     %% Connection-level receive window shared by all streams. Default 65535.
@@ -660,11 +664,12 @@ server_port({_, _, Port}) -> Port.
 %% TLS connection yourself, complete the handshake, resolve ALPN, and hand the
 %% `h2' connections here while dispatching `http/1.1' to your own stack. One
 %% port, one certificate, one acceptor pool, both protocols. `Opts' is the same
-%% `server_opts()' map `start_server/2' takes. It reads `handler' and the
-%% connection options (`settings', `enable_connect_protocol',
-%% `connection_window_size', `notify_peer_settings', `max_body_size',
-%% `goaway_timeout'), derived through the same code the built-in acceptor
-%% uses; the listener keys are the caller's business.
+%% `server_opts()' map `start_server/2' takes. It reads `handler',
+%% `handler_mode', and the connection options (`settings',
+%% `enable_connect_protocol', `connection_window_size',
+%% `notify_peer_settings', `max_body_size', `goaway_timeout',
+%% `flow_control', `stream_handler'), derived through the same code the
+%% built-in acceptor uses; the listener keys are the caller's business.
 %%
 %% ```
 %% {ok, Sock}   = ssl:transport_accept(Listen),
@@ -1018,10 +1023,11 @@ send_response(Conn, StreamId, Status, Headers, Opts) when is_map(Opts) ->
 
 %% @doc Send a complete response (headers + full body) in a single call. This is
 %% the fast path for the common request/response case: one message to the
-%% connection and one socket write (HEADERS coalesced with DATA), versus the two
-%% round-trips of send_response/4 followed by send_data/4. Falls back to the
-%% granular path transparently when the response cannot be coalesced (oversized
-%% headers/body, CONNECT tunnels).
+%% connection, coalescing HEADERS with flow-control-ready DATA frames (and
+%% batching consecutive compatible responses), versus the two round-trips of
+%% send_response/4 followed by send_data/4. Falls back to the granular path
+%% transparently when the response cannot be coalesced (oversized headers/body,
+%% CONNECT tunnels).
 -spec respond(connection(), stream_id(), status(), headers(), binary()) ->
     ok | {error, term()}.
 respond(Conn, StreamId, Status, Headers, Body) ->
