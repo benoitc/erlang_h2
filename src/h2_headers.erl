@@ -74,19 +74,30 @@ parse_content_length([_ | Rest], Acc) ->
 
 %% RFC 9110 §8.6: Content-Length = 1*DIGIT (strict ASCII decimal digits only;
 %% signs such as "+1" or "-1", whitespace, and empty values are malformed).
+%% Leading zeros are stripped in O(N) with zero allocation, the remaining
+%% significant digits are verified in O(N) (4 bytes per step), and ERTS
+%% binary_to_integer/1 performs the numeric conversion in C without O(N^2)
+%% per-digit bignum allocation.
 parse_nonneg_integer(<<>>) ->
     error;
 parse_nonneg_integer(Bin) when is_binary(Bin) ->
-    parse_decimal_digits(Bin, 0);
+    strip_zeros_and_parse(Bin);
 parse_nonneg_integer(_) ->
     error.
 
-parse_decimal_digits(<<>>, Acc) ->
-    {ok, Acc};
-parse_decimal_digits(<<C, Rest/binary>>, Acc) when C >= $0, C =< $9 ->
-    parse_decimal_digits(Rest, Acc * 10 + (C - $0));
-parse_decimal_digits(_, _) ->
-    error.
+strip_zeros_and_parse(<<$0, $0, $0, $0, Rest/binary>>) ->
+    strip_zeros_and_parse(Rest);
+strip_zeros_and_parse(<<$0, Rest/binary>>) ->
+    strip_zeros_and_parse(Rest);
+strip_zeros_and_parse(<<>>) ->
+    %% Non-empty input (checked in parse_nonneg_integer/1) consisting purely
+    %% of ASCII '0' digits.
+    {ok, 0};
+strip_zeros_and_parse(SigBin) ->
+    case is_decimal_digits(SigBin) of
+        true  -> {ok, binary_to_integer(SigBin)};
+        false -> error
+    end.
 
 is_valid_content_length(<<>>) ->
     false;
@@ -95,10 +106,14 @@ is_valid_content_length(Bin) when is_binary(Bin) ->
 is_valid_content_length(_) ->
     false.
 
+is_decimal_digits(<<A, B, C, D, Rest/binary>>)
+  when A >= $0, A =< $9, B >= $0, B =< $9,
+       C >= $0, C =< $9, D >= $0, D =< $9 ->
+    is_decimal_digits(Rest);
+is_decimal_digits(<<A, Rest/binary>>) when A >= $0, A =< $9 ->
+    is_decimal_digits(Rest);
 is_decimal_digits(<<>>) ->
     true;
-is_decimal_digits(<<C, Rest/binary>>) when C >= $0, C =< $9 ->
-    is_decimal_digits(Rest);
 is_decimal_digits(_) ->
     false.
 
@@ -549,13 +564,26 @@ parse_content_length_test_() ->
      ?_assertEqual({error, protocol_error},
                    parse_content_length([{<<"content-length">>, <<>>}])),
      ?_assertEqual({ok, 0}, parse_nonneg_integer(<<"0">>)),
+     ?_assertEqual({ok, 0}, parse_nonneg_integer(binary:copy(<<"0">>, 10000))),
      ?_assertEqual({ok, 42}, parse_nonneg_integer(<<"42">>)),
+     ?_assertEqual({ok, 42}, parse_nonneg_integer(<<(binary:copy(<<"0">>, 10000))/binary, "42">>)),
+     ?_assertEqual({ok, binary_to_integer(binary:copy(<<"9">>, 20000))},
+                   parse_nonneg_integer(binary:copy(<<"9">>, 20000))),
      ?_assertEqual(error, parse_nonneg_integer(<<"+1">>)),
+     ?_assertEqual(error, parse_nonneg_integer(<<"0+1">>)),
+     ?_assertEqual(error, parse_nonneg_integer(<<"0000+1">>)),
+     ?_assertEqual(error, parse_nonneg_integer(<<"00000-1">>)),
      ?_assertEqual(error, parse_nonneg_integer(<<"-0">>)),
      ?_assertEqual(error, parse_nonneg_integer(<<>>)),
      ?_assert(is_valid_content_length(<<"0">>)),
+     ?_assert(is_valid_content_length(binary:copy(<<"9">>, 20000))),
      ?_assertNot(is_valid_content_length(<<"+1">>)),
-     ?_assertNot(is_valid_content_length(<<>>))].
+     ?_assertNot(is_valid_content_length(<<>>))] ++
+    %% Verify every non-digit byte is rejected at every offset across the 4-byte unroll.
+    [?_assertEqual(error,
+                   parse_nonneg_integer(
+                       <<(binary:copy(<<"1">>, Offset))/binary, Bad, "9">>))
+     || Offset <- lists:seq(0, 7), Bad <- [$+, $-, $\s, $\t, $/, $:, $a, 0]].
 
 header_value_validation_test_() ->
     [?_assertEqual({error, protocol_error},

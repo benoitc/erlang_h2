@@ -43,7 +43,9 @@ header_validation_test_() ->
       {"outbound client requests reject signed Content-Length and duplicate Host",
        {timeout, 30, fun outbound_request_wire/0}},
       {"outbound server responses reject signed and conflicting Content-Length",
-       {timeout, 30, fun outbound_response_wire/0}}]}.
+       {timeout, 30, fun outbound_response_wire/0}},
+      {"large decimal Content-Length respects max_body_size without excessive work",
+       {timeout, 30, fun large_content_length_max_body_size/0}}]}.
 
 %% ---------------------------------------------------------------------------
 %% 1. Unit checks: Content-Length (RFC 9110 §8.6, RFC 9113 §8.1.1)
@@ -61,9 +63,12 @@ content_length_unit() ->
     ValidCases = [
         {[{<<"content-length">>, <<"0">>}], 0},
         {[{<<"content-length">>, <<"00">>}], 0},
+        {[{<<"content-length">>, binary:copy(<<"0">>, 1000)}], 0},
+        {[{<<"content-length">>, <<(binary:copy(<<"0">>, 1000))/binary, "42">>}], 42},
         {[{<<"content-length">>, <<"42">>}], 42},
         {[{<<"content-length">>, <<"123456789012">>}], 123456789012},
-        {[{<<"content-length">>, <<"42">>}, {<<"content-length">>, <<"42">>}], 42}
+        {[{<<"content-length">>, <<"42">>}, {<<"content-length">>, <<"42">>}], 42},
+        {[{<<"content-length">>, <<"0042">>}, {<<"content-length">>, <<"0042">>}], 42}
     ],
     lists:foreach(fun({CLs, Expected}) ->
         ?assertEqual({ok, Expected}, h2_headers:parse_content_length(CLs)),
@@ -78,6 +83,8 @@ content_length_unit() ->
         [{<<"content-length">>, <<"+0">>}],
         [{<<"content-length">>, <<"+1">>}],
         [{<<"content-length">>, <<"+42">>}],
+        [{<<"content-length">>, <<"0+1">>}],
+        [{<<"content-length">>, <<"0000+1">>}],
         [{<<"content-length">>, <<"-0">>}],
         [{<<"content-length">>, <<"-1">>}],
         [{<<"content-length">>, <<>>}],
@@ -379,6 +386,63 @@ outbound_response_wire() ->
             ?assert(false)
         end
     end).
+
+%% ---------------------------------------------------------------------------
+%% 7. Large decimal Content-Length (leading zeros + 20k digits) and max_body_size
+%% ---------------------------------------------------------------------------
+
+large_content_length_max_body_size() ->
+    %% 1,000-digit Content-Length exceeds max_body_size => 1024 -> 413 response.
+    HugeCL = binary:copy(<<"9">>, 1000),
+    Test = self(),
+    Handler = fun(Conn, Sid, _M, Path, _H) ->
+        Test ! {handled, Sid, Path},
+        ok = h2:respond(Conn, Sid, 200, [], <<"ok">>)
+    end,
+    {ok, Server} = h2:start_server(0, #{
+        transport => tcp,
+        handler => Handler,
+        max_body_size => 1024
+    }),
+    try
+        Port = h2:server_port(Server),
+        {ok, Sock} = gen_tcp:connect("127.0.0.1", Port,
+                                     [binary, {active, false}, {packet, raw}, {nodelay, true}]),
+        try
+            ok = gen_tcp:send(Sock, [?PREFACE, frame(?SETTINGS, 0, 0, <<>>)]),
+            Raw0 = handshake_client(#{sock => Sock, buf => <<>>,
+                                      enc => h2_hpack:new_context(),
+                                      dec => h2_hpack:new_context()}),
+            %% S1: huge valid decimal CL > max_body_size -> server answers 413 directly.
+            Raw1 = send_req_headers(Raw0, 1, [
+                {<<":method">>, <<"POST">>},
+                {<<":scheme">>, <<"http">>},
+                {<<":authority">>, <<"example.com">>},
+                {<<":path">>, <<"/huge-cl">>},
+                {<<"content-length">>, HugeCL}
+            ], false),
+            {Frames1, Raw2} = wait_stream_end(Raw1, 1),
+            [{?HEADERS, _, 1, HB1} | _] = Frames1,
+            {ok, Dec1, DecCtx1} = h2_hpack:decode(HB1, maps:get(dec, Raw2)),
+            ?assertEqual(<<"413">>, proplists:get_value(<<":status">>, Dec1)),
+
+            %% S3: 1,000 leading zeros followed by "0" (= 0 <= max_body_size) -> accepted!
+            Raw3 = send_req_headers(Raw2#{dec => DecCtx1}, 3, [
+                {<<":method">>, <<"GET">>},
+                {<<":scheme">>, <<"http">>},
+                {<<":authority">>, <<"example.com">>},
+                {<<":path">>, <<"/zeros">>},
+                {<<"content-length">>, binary:copy(<<"0">>, 1000)}
+            ], true),
+            {Frames3, _} = wait_stream_end(Raw3, 3),
+            ?assertMatch([{?HEADERS, _, 3, _}, {?DATA, _, 3, <<"ok">>}], Frames3),
+            ?assertEqual([{3, <<"/zeros">>}], drain_handled())
+        after
+            gen_tcp:close(Sock)
+        end
+    after
+        h2:stop_server(Server)
+    end.
 
 %% ---------------------------------------------------------------------------
 %% Wire helpers
