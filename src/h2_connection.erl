@@ -4016,28 +4016,48 @@ commit_flush_batch(IoAcc, Commits, ConnWindow, Q, Seq, OrigState) ->
             apply_flush_commits(lists:reverse(Commits), State0)
     end.
 
-apply_flush_commits([], State) ->
-    {ok, State};
-apply_flush_commits([Entry | Rest], State) ->
-    case apply_flush_commit(Entry, State) of
-        {ok, State1} ->
-            apply_flush_commits(Rest, State1);
-        {error, Reason, State1} ->
-            {error, Reason, fail_all_send_waiters(Reason, State1)}
+%% Two-phase commit after a successful coalesced DATA write:
+%%   Phase 1 (`apply_data_commits/4'): purely commit EVERY staged DATA
+%%     transition, window decrement, queue update, drained blocking-waiter
+%%     `ok' reply, and stream closure (no socket I/O — cannot fail).
+%%   Phase 2 (`flush_deferred_trailers/2'): emit deferred trailer HEADERS in
+%%     commit order. If any trailer write fails, fail ONLY the remaining
+%%     unsatisfied waiters (every waiter whose DATA already wrote was settled
+%%     once in Phase 1) and propagate `{error, Reason, State}'.
+apply_flush_commits(Commits, State) ->
+    {State1, TrailerSidsRev, CastSidsRev} = apply_data_commits(Commits, State, [], []),
+    case flush_deferred_trailers(lists:reverse(TrailerSidsRev), State1) of
+        {ok, State2} ->
+            lists:foreach(fun(Sid) ->
+                gen_statem:cast(self(), {flush_stream, Sid})
+            end, lists:reverse(CastSidsRev)),
+            {ok, State2};
+        {error, Reason, StateErr} ->
+            {error, Reason, fail_all_send_waiters(Reason, StateErr)}
     end.
 
-apply_flush_commit({requeue, StreamId, NewKey}, #state{streams = Streams} = State) ->
+apply_data_commits([], State, TrailerSids, CastSids) ->
+    {State, TrailerSids, CastSids};
+apply_data_commits([Entry | Rest], State, TrailerSids, CastSids) ->
+    {State1, TrailerSids1, CastSids1} =
+        apply_data_commit(Entry, State, TrailerSids, CastSids),
+    apply_data_commits(Rest, State1, TrailerSids1, CastSids1).
+
+apply_data_commit({requeue, StreamId, NewKey}, #state{streams = Streams} = State,
+                  TrailerSids, CastSids) ->
     case maps:find(StreamId, Streams) of
         {ok, Stream} ->
-            {ok, State#state{
+            State1 = State#state{
                 streams = maps:put(StreamId, Stream#stream{send_queue_key = NewKey}, Streams)
-            }};
+            },
+            {State1, TrailerSids, CastSids};
         error ->
-            {ok, State}
+            {State, TrailerSids, CastSids}
     end;
-apply_flush_commit({empty_end, StreamId}, #state{streams = Streams} = State) ->
+apply_data_commit({empty_end, StreamId}, #state{streams = Streams} = State,
+                  TrailerSids, CastSids) ->
     case maps:find(StreamId, Streams) of
-        {ok, #stream{state = SState} = Stream} ->
+        {ok, #stream{state = SState, pending_trailers = Trailers} = Stream} ->
             NewStreamState = after_local_end(SState),
             Stream1 = Stream#stream{
                 pending_end_stream = false,
@@ -4048,29 +4068,33 @@ apply_flush_commit({empty_end, StreamId}, #state{streams = Streams} = State) ->
             State2 = release_send_waiters_if_drained(StreamId, State1),
             case NewStreamState =:= closed andalso SState =:= half_closed_remote of
                 true ->
-                    {ok, close_stream(StreamId, end_stream, State2)};
+                    {close_stream(StreamId, end_stream, State2), TrailerSids, CastSids};
                 false ->
-                    maybe_flush_pending_trailers(StreamId, State2)
+                    TrailerSids1 = maybe_add_trailer_sid(StreamId, Trailers, TrailerSids),
+                    {State2, TrailerSids1, CastSids}
             end;
         error ->
-            {ok, State}
+            {State, TrailerSids, CastSids}
     end;
-apply_flush_commit({drained_empty, StreamId}, #state{streams = Streams} = State) ->
+apply_data_commit({drained_empty, StreamId}, #state{streams = Streams} = State,
+                  TrailerSids, CastSids) ->
     case maps:find(StreamId, Streams) of
-        {ok, Stream} ->
+        {ok, #stream{pending_trailers = Trailers} = Stream} ->
             State1 = State#state{
                 streams = maps:put(StreamId, Stream#stream{send_queue_key = undefined}, Streams)
             },
             State2 = release_send_waiters_if_drained(StreamId, State1),
-            maybe_flush_pending_trailers(StreamId, State2);
+            TrailerSids1 = maybe_add_trailer_sid(StreamId, Trailers, TrailerSids),
+            {State2, TrailerSids1, CastSids};
         error ->
-            {ok, State}
+            {State, TrailerSids, CastSids}
     end;
-apply_flush_commit({chunk, StreamId, ToSend, Remaining, IsEnd, NewKey, NeedsCast},
-                   #state{streams = Streams} = State) ->
+apply_data_commit({chunk, StreamId, ToSend, Remaining, IsEnd, NewKey, NeedsCast},
+                  #state{streams = Streams} = State, TrailerSids, CastSids) ->
     case maps:find(StreamId, Streams) of
         {ok, #stream{state = StreamState, window_size = StreamWindow,
-                     pending_end_stream = PendingEnd} = Stream} ->
+                     pending_end_stream = PendingEnd,
+                     pending_trailers = Trailers} = Stream} ->
             StillPending = Remaining =/= <<>>,
             NewStreamState = case IsEnd of
                 true  -> after_local_end(StreamState);
@@ -4087,25 +4111,40 @@ apply_flush_commit({chunk, StreamId, ToSend, Remaining, IsEnd, NewKey, NeedsCast
                 true  -> put_stream(StreamId, Stream1, State);
                 false -> State#state{streams = maps:put(StreamId, Stream1, Streams)}
             end,
-            case NeedsCast of
-                true  -> gen_statem:cast(self(), {flush_stream, StreamId});
-                false -> ok
+            CastSids1 = case NeedsCast of
+                true  -> [StreamId | CastSids];
+                false -> CastSids
             end,
             case StillPending of
                 true ->
-                    {ok, State1};
+                    {State1, TrailerSids, CastSids1};
                 false ->
                     State2 = release_send_waiters_if_drained(StreamId, State1),
                     case NewStreamState =:= closed
                          andalso StreamState =:= half_closed_remote of
                         true ->
-                            {ok, close_stream(StreamId, end_stream, State2)};
+                            {close_stream(StreamId, end_stream, State2),
+                             TrailerSids, CastSids1};
                         false ->
-                            maybe_flush_pending_trailers(StreamId, State2)
+                            TrailerSids1 = maybe_add_trailer_sid(StreamId, Trailers, TrailerSids),
+                            {State2, TrailerSids1, CastSids1}
                     end
             end;
         error ->
-            {ok, State}
+            {State, TrailerSids, CastSids}
+    end.
+
+maybe_add_trailer_sid(_StreamId, undefined, Acc) -> Acc;
+maybe_add_trailer_sid(StreamId, _Trailers, Acc)  -> [StreamId | Acc].
+
+flush_deferred_trailers([], State) ->
+    {ok, State};
+flush_deferred_trailers([StreamId | Rest], State) ->
+    case maybe_flush_pending_trailers(StreamId, State) of
+        {ok, State1} ->
+            flush_deferred_trailers(Rest, State1);
+        {error, _Reason, _State1} = Err ->
+            Err
     end.
 
 %% Send one flow-control-ready coalesced batch of DATA frames from the stream's
@@ -4631,7 +4670,9 @@ fault_test_state(FaultSock, ConnWindow) ->
         decode_context = h2_hpack:new_context(),
         streams = #{},
         conn_window_size = ConnWindow,
-        recv_conn_window_size = 65535
+        recv_conn_window_size = 65535,
+        preface_received = true,
+        settings_acked = true
     }.
 
 drain_tag_replies(Tag) ->
@@ -4785,4 +4826,268 @@ failed_response_batch_followed_by_fallback_test() ->
         h2_fault_transport:stop(FaultSock),
         receive flush_out_batch -> ok after 0 -> ok end
     end.
+
+%% Issue 2(a): Two fully drained streams in ONE successful DATA batch (under
+%% both SETTINGS window growth and connection-level WINDOW_UPDATE), followed by
+%% the first stream's deferred trailer write failing. BOTH drained DATA waiters
+%% MUST settle `ok' exactly once (neither may receive `{error, closed}').
+two_drained_streams_first_trailer_fails_test() ->
+    lists:foreach(fun(Trigger) ->
+        Outcomes = case Trigger of
+            settings -> [ok, ok, {error, closed}];
+            conn_wu  -> [ok, {error, closed}]
+        end,
+        FaultSock = h2_fault_transport:start(Outcomes),
+        try
+            Tag1 = make_ref(), Tag3 = make_ref(),
+            T1 = erlang:start_timer(5000, self(), send_timeout),
+            T3 = erlang:start_timer(5000, self(), send_timeout),
+            {ConnWin, StreamWin, Frame} = case Trigger of
+                settings -> {65535, 0, h2_frame:settings([{4, 65535 * 2}])};
+                conn_wu  -> {0, 65535, h2_frame:window_update(0, 65535)}
+            end,
+            S0 = fault_test_state(FaultSock, ConnWin),
+            St1 = #stream{id = 1, state = half_closed_remote, window_size = StreamWin,
+                          recv_window_size = 65535, send_buffer = <<"d1">>,
+                          pending_end_stream = false, response_seen_final = true,
+                          pending_trailers = [{<<"grpc-status">>, <<"0">>}],
+                          send_waiters = [{{self(), Tag1}, T1}]},
+            St3 = #stream{id = 3, state = half_closed_remote, window_size = StreamWin,
+                          recv_window_size = 65535, send_buffer = <<"d3">>,
+                          pending_end_stream = true, response_seen_final = true,
+                          send_waiters = [{{self(), Tag3}, T3}]},
+            S1 = enqueue_send(1, St1, put_stream(1, St1, S0)),
+            S2 = enqueue_send(3, St3, put_stream(3, St3, S1)),
+            ?assertMatch({stop, {shutdown, {send_failed, closed}}, _},
+                         handle_frame(connected, Frame, S2)),
+            Writes = h2_fault_transport:writes(FaultSock),
+            {DataWrite, TrWrite} = case Trigger of
+                settings ->
+                    [AckW, DW, TW] = Writes,
+                    ?assertEqual(<<0:24, ?SETTINGS:8, ?FLAG_ACK:8, 0:1, 0:31>>, AckW),
+                    {DW, TW};
+                conn_wu ->
+                    [DW, TW] = Writes,
+                    {DW, TW}
+            end,
+            %% One coalesced DATA batch carrying stream 1 DATA + stream 3 DATA(FIN).
+            ?assertEqual(<<2:24, ?DATA:8, 0:8, 0:1, 1:31, "d1",
+                           2:24, ?DATA:8, ?FLAG_END_STREAM:8, 0:1, 3:31, "d3">>,
+                         DataWrite),
+            %% Next write attempted: stream 1 trailer HEADERS(END_STREAM|END_HEADERS).
+            <<_Len:24, ?HEADERS:8, TFlags:8, 0:1, 1:31, _/binary>> = TrWrite,
+            ?assertEqual(?FLAG_END_STREAM bor ?FLAG_END_HEADERS, TFlags),
+            %% BOTH drained DATA waiters settled `ok' exactly once.
+            ?assertEqual([ok], drain_tag_replies(Tag1)),
+            ?assertEqual([ok], drain_tag_replies(Tag3)),
+            ?assertEqual(false, erlang:read_timer(T1)),
+            ?assertEqual(false, erlang:read_timer(T3))
+        after
+            h2_fault_transport:stop(FaultSock)
+        end
+    end, [settings, conn_wu]).
+
+%% Issue 2(b): Two fully drained streams + a third partially buffered stream
+%% in one successful DATA batch followed by stream 1's trailer failure.
+%% Streams 1 & 3 settle `ok' once; stream 5 (still buffered) fails once.
+two_drained_plus_third_partial_stream_trailer_fails_test() ->
+    FaultSock = h2_fault_transport:start([ok, {error, closed}]),
+    try
+        Tag1 = make_ref(), Tag3 = make_ref(), Tag5 = make_ref(),
+        T1 = erlang:start_timer(5000, self(), send_timeout),
+        T3 = erlang:start_timer(5000, self(), send_timeout),
+        T5 = erlang:start_timer(5000, self(), send_timeout),
+        S0 = fault_test_state(FaultSock, 0),
+        St1 = #stream{id = 1, state = half_closed_remote, window_size = 65535,
+                      recv_window_size = 65535, send_buffer = <<"d1">>,
+                      pending_end_stream = false, response_seen_final = true,
+                      pending_trailers = [{<<"grpc-status">>, <<"0">>}],
+                      send_waiters = [{{self(), Tag1}, T1}]},
+        St3 = #stream{id = 3, state = half_closed_remote, window_size = 65535,
+                      recv_window_size = 65535, send_buffer = <<"d3">>,
+                      pending_end_stream = true, response_seen_final = true,
+                      send_waiters = [{{self(), Tag3}, T3}]},
+        St5 = #stream{id = 5, state = open, window_size = 4,
+                      recv_window_size = 65535, send_buffer = <<"abcdefgh">>,
+                      pending_end_stream = true, response_seen_final = true,
+                      send_waiters = [{{self(), Tag5}, T5}]},
+        S1 = enqueue_send(1, St1, put_stream(1, St1, S0)),
+        S2 = enqueue_send(3, St3, put_stream(3, St3, S1)),
+        S3 = enqueue_send(5, St5, put_stream(5, St5, S2)),
+        ?assertMatch({stop, {shutdown, {send_failed, closed}}, _},
+                     handle_frame(connected, h2_frame:window_update(0, 65535), S3)),
+        [DataWrite, TrWrite] = h2_fault_transport:writes(FaultSock),
+        ?assertEqual(<<2:24, ?DATA:8, 0:8, 0:1, 1:31, "d1",
+                       2:24, ?DATA:8, ?FLAG_END_STREAM:8, 0:1, 3:31, "d3",
+                       4:24, ?DATA:8, 0:8, 0:1, 5:31, "abcd">>,
+                     DataWrite),
+        <<_Len:24, ?HEADERS:8, TFlags:8, 0:1, 1:31, _/binary>> = TrWrite,
+        ?assertEqual(?FLAG_END_STREAM bor ?FLAG_END_HEADERS, TFlags),
+        ?assertEqual([ok], drain_tag_replies(Tag1)),
+        ?assertEqual([ok], drain_tag_replies(Tag3)),
+        ?assertEqual([{error, closed}], drain_tag_replies(Tag5)),
+        ?assertEqual(false, erlang:read_timer(T1)),
+        ?assertEqual(false, erlang:read_timer(T3)),
+        ?assertEqual(false, erlang:read_timer(T5))
+    after
+        h2_fault_transport:stop(FaultSock)
+    end.
+
+%% Issue 2(c): Reversed stream enqueue order ([3, 1]) where stream 3 has
+%% deferred trailers that fail after the shared DATA batch succeeds.
+reversed_stream_order_drained_and_trailer_fails_test() ->
+    FaultSock = h2_fault_transport:start([ok, {error, closed}]),
+    try
+        Tag1 = make_ref(), Tag3 = make_ref(),
+        T1 = erlang:start_timer(5000, self(), send_timeout),
+        T3 = erlang:start_timer(5000, self(), send_timeout),
+        S0 = fault_test_state(FaultSock, 0),
+        St3 = #stream{id = 3, state = half_closed_remote, window_size = 65535,
+                      recv_window_size = 65535, send_buffer = <<"s3">>,
+                      pending_end_stream = false, response_seen_final = true,
+                      pending_trailers = [{<<"x-ord">>, <<"first">>}],
+                      send_waiters = [{{self(), Tag3}, T3}]},
+        St1 = #stream{id = 1, state = half_closed_remote, window_size = 65535,
+                      recv_window_size = 65535, send_buffer = <<"s1">>,
+                      pending_end_stream = true, response_seen_final = true,
+                      send_waiters = [{{self(), Tag1}, T1}]},
+        S1 = enqueue_send(3, St3, put_stream(3, St3, S0)),
+        S2 = enqueue_send(1, St1, put_stream(1, St1, S1)),
+        ?assertMatch({stop, {shutdown, {send_failed, closed}}, _},
+                     handle_frame(connected, h2_frame:window_update(0, 65535), S2)),
+        [DataWrite, TrWrite] = h2_fault_transport:writes(FaultSock),
+        ?assertEqual(<<2:24, ?DATA:8, 0:8, 0:1, 3:31, "s3",
+                       2:24, ?DATA:8, ?FLAG_END_STREAM:8, 0:1, 1:31, "s1">>,
+                     DataWrite),
+        <<_Len:24, ?HEADERS:8, TFlags:8, 0:1, 3:31, _/binary>> = TrWrite,
+        ?assertEqual(?FLAG_END_STREAM bor ?FLAG_END_HEADERS, TFlags),
+        ?assertEqual([ok], drain_tag_replies(Tag3)),
+        ?assertEqual([ok], drain_tag_replies(Tag1)),
+        ?assertEqual(false, erlang:read_timer(T3)),
+        ?assertEqual(false, erlang:read_timer(T1))
+    after
+        h2_fault_transport:stop(FaultSock)
+    end.
+
+%% Issue 2(d): Multiple deferred trailers where the first trailer succeeds and
+%% the second trailer fails; verifies HPACK ordering, exact wire frames, and
+%% per-waiter settlement (drained streams ok, still-blocked stream fails).
+multiple_deferred_trailers_later_trailer_fails_test() ->
+    FaultSock = h2_fault_transport:start([ok, ok, {error, closed}]),
+    try
+        Tag1 = make_ref(), Tag3 = make_ref(), Tag5 = make_ref(),
+        T1 = erlang:start_timer(5000, self(), send_timeout),
+        T3 = erlang:start_timer(5000, self(), send_timeout),
+        T5 = erlang:start_timer(5000, self(), send_timeout),
+        S0 = fault_test_state(FaultSock, 0),
+        St1 = #stream{id = 1, state = half_closed_remote, window_size = 65535,
+                      recv_window_size = 65535, send_buffer = <<"a1">>,
+                      pending_end_stream = false, response_seen_final = true,
+                      pending_trailers = [{<<"x-tr">>, <<"one">>}],
+                      send_waiters = [{{self(), Tag1}, T1}]},
+        St3 = #stream{id = 3, state = half_closed_remote, window_size = 65535,
+                      recv_window_size = 65535, send_buffer = <<"a3">>,
+                      pending_end_stream = false, response_seen_final = true,
+                      pending_trailers = [{<<"x-tr">>, <<"two">>}],
+                      send_waiters = [{{self(), Tag3}, T3}]},
+        St5 = #stream{id = 5, state = open, window_size = 0,
+                      recv_window_size = 65535, send_buffer = <<"blocked">>,
+                      pending_end_stream = true, response_seen_final = true,
+                      send_waiters = [{{self(), Tag5}, T5}]},
+        S1 = enqueue_send(1, St1, put_stream(1, St1, S0)),
+        S2 = enqueue_send(3, St3, put_stream(3, St3, S1)),
+        S3 = enqueue_send(5, St5, put_stream(5, St5, S2)),
+        ?assertMatch({stop, {shutdown, {send_failed, closed}}, _},
+                     handle_frame(connected, h2_frame:window_update(0, 65535), S3)),
+        [DataWrite, Tr1Write, Tr3Write] = h2_fault_transport:writes(FaultSock),
+        ?assertEqual(<<2:24, ?DATA:8, 0:8, 0:1, 1:31, "a1",
+                       2:24, ?DATA:8, 0:8, 0:1, 3:31, "a3">>,
+                     DataWrite),
+        <<L1:24, ?HEADERS:8, F1:8, 0:1, 1:31, HB1:L1/binary>> = Tr1Write,
+        <<L3:24, ?HEADERS:8, F3:8, 0:1, 3:31, HB3:L3/binary>> = Tr3Write,
+        ?assertEqual(?FLAG_END_STREAM bor ?FLAG_END_HEADERS, F1),
+        ?assertEqual(?FLAG_END_STREAM bor ?FLAG_END_HEADERS, F3),
+        %% Decode both trailer blocks in order with one HPACK decoder.
+        Dec0 = h2_hpack:new_context(),
+        {ok, H1, Dec1} = h2_hpack:decode(HB1, Dec0),
+        {ok, H3, _Dec2} = h2_hpack:decode(HB3, Dec1),
+        ?assertEqual([{<<"x-tr">>, <<"one">>}], H1),
+        ?assertEqual([{<<"x-tr">>, <<"two">>}], H3),
+        ?assertEqual([ok], drain_tag_replies(Tag1)),
+        ?assertEqual([ok], drain_tag_replies(Tag3)),
+        ?assertEqual([{error, closed}], drain_tag_replies(Tag5)),
+        ?assertEqual(false, erlang:read_timer(T1)),
+        ?assertEqual(false, erlang:read_timer(T3)),
+        ?assertEqual(false, erlang:read_timer(T5))
+    after
+        h2_fault_transport:stop(FaultSock)
+    end.
+
+%% Issue 2(e): Successful multi-stream DATA batch + multiple deferred trailers
+%% on BOTH connection-level WINDOW_UPDATE and SETTINGS window growth paths.
+settings_and_conn_wu_multi_trailer_healthy_test() ->
+    lists:foreach(fun(Trigger) ->
+        FaultSock = h2_fault_transport:start([]),
+        try
+            Tag1 = make_ref(), Tag3 = make_ref(), Tag5 = make_ref(),
+            T1 = erlang:start_timer(5000, self(), send_timeout),
+            T3 = erlang:start_timer(5000, self(), send_timeout),
+            T5 = erlang:start_timer(5000, self(), send_timeout),
+            {ConnWin, StreamWin, Frame} = case Trigger of
+                settings -> {65535, 0, h2_frame:settings([{4, 65535 * 2}])};
+                conn_wu  -> {0, 65535, h2_frame:window_update(0, 65535)}
+            end,
+            S0 = fault_test_state(FaultSock, ConnWin),
+            St1 = #stream{id = 1, state = half_closed_remote, window_size = StreamWin,
+                          recv_window_size = 65535, send_buffer = <<"d1">>,
+                          pending_end_stream = false, response_seen_final = true,
+                          pending_trailers = [{<<"x-s">>, <<"1">>}],
+                          send_waiters = [{{self(), Tag1}, T1}]},
+            St3 = #stream{id = 3, state = half_closed_remote, window_size = StreamWin,
+                          recv_window_size = 65535, send_buffer = <<"d3">>,
+                          pending_end_stream = false, response_seen_final = true,
+                          pending_trailers = [{<<"x-s">>, <<"3">>}],
+                          send_waiters = [{{self(), Tag3}, T3}]},
+            St5 = #stream{id = 5, state = half_closed_remote, window_size = StreamWin,
+                          recv_window_size = 65535, send_buffer = <<"d5">>,
+                          pending_end_stream = true, response_seen_final = true,
+                          send_waiters = [{{self(), Tag5}, T5}]},
+            S1 = enqueue_send(1, St1, put_stream(1, St1, S0)),
+            S2 = enqueue_send(3, St3, put_stream(3, St3, S1)),
+            S3 = enqueue_send(5, St5, put_stream(5, St5, S2)),
+            {ok, connected, SOut} = handle_frame(connected, Frame, S3),
+            Writes = h2_fault_transport:writes(FaultSock),
+            {DataWrite, Tr1Write, Tr3Write} = case Trigger of
+                settings ->
+                    [AckW, DW, TW1, TW3] = Writes,
+                    ?assertEqual(<<0:24, ?SETTINGS:8, ?FLAG_ACK:8, 0:1, 0:31>>, AckW),
+                    {DW, TW1, TW3};
+                conn_wu ->
+                    [DW, TW1, TW3] = Writes,
+                    {DW, TW1, TW3}
+            end,
+            ?assertEqual(<<2:24, ?DATA:8, 0:8, 0:1, 1:31, "d1",
+                           2:24, ?DATA:8, 0:8, 0:1, 3:31, "d3",
+                           2:24, ?DATA:8, ?FLAG_END_STREAM:8, 0:1, 5:31, "d5">>,
+                         DataWrite),
+            <<L1:24, ?HEADERS:8, F1:8, 0:1, 1:31, HB1:L1/binary>> = Tr1Write,
+            <<L3:24, ?HEADERS:8, F3:8, 0:1, 3:31, HB3:L3/binary>> = Tr3Write,
+            ?assertEqual(?FLAG_END_STREAM bor ?FLAG_END_HEADERS, F1),
+            ?assertEqual(?FLAG_END_STREAM bor ?FLAG_END_HEADERS, F3),
+            Dec0 = h2_hpack:new_context(),
+            {ok, H1, Dec1} = h2_hpack:decode(HB1, Dec0),
+            {ok, H3, _} = h2_hpack:decode(HB3, Dec1),
+            ?assertEqual([{<<"x-s">>, <<"1">>}], H1),
+            ?assertEqual([{<<"x-s">>, <<"3">>}], H3),
+            ?assertEqual([ok], drain_tag_replies(Tag1)),
+            ?assertEqual([ok], drain_tag_replies(Tag3)),
+            ?assertEqual([ok], drain_tag_replies(Tag5)),
+            assert_send_queue_invariant(SOut),
+            ?assertEqual([], gb_trees:values(SOut#state.send_queue)),
+            ?assertEqual(0, SOut#state.active_stream_count),
+            ?assertEqual(0, SOut#state.peer_active_stream_count)
+        after
+            h2_fault_transport:stop(FaultSock)
+        end
+    end, [settings, conn_wu]).
 -endif.
