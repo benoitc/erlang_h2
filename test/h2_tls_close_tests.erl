@@ -1,17 +1,22 @@
 %% @doc When the peer goes away, the owner and stream handlers must learn it
-%% promptly. Two paths delayed {closed, _} by about 5 s:
+%% promptly. Three paths delayed {closed, _} by about 5 s:
 %%
 %% - On a server TLS socket, ssl:close/1 waits up to 5 s for a silent peer to
 %%   close TCP, and terminate/3 closed before notifying.
 %% - A connection that had sent GOAWAY for a connection error dropped bytes
 %%   the peer sent afterwards without asking the socket for more, so the
 %%   peer's close was never seen until the 5 s close timer fired.
+%% - In closing(enter, ...) and closing(info, {tcp|ssl, Socket, _Data}, ...),
+%%   ignoring {error, closed} from set_active/2 left the connection parked in
+%%   closing for the full 5 s close timer when the peer closed before
+%%   set_active/2 ran (notably over TLS after GOAWAY(ENHANCE_YOUR_CALM)).
 -module(h2_tls_close_tests).
 
 -ifdef(TEST).
 -include_lib("eunit/include/eunit.hrl").
 
 -define(PREFACE, <<"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n">>).
+-define(ENHANCE_YOUR_CALM, 11).
 %% Well under the 5 s close timer.
 -define(BOUND, 500).
 
@@ -31,6 +36,18 @@ close_test_() ->
        {timeout, 30, fun() -> close_after_connection_error(ssl) end}},
       {"TCP: peer close seen after a connection error and more data",
        {timeout, 30, fun() -> close_after_connection_error(gen_tcp) end}},
+      {"TLS: immediate teardown when peer closes right after GOAWAY(ENHANCE_YOUR_CALM)",
+       {timeout, 30, fun() -> close_after_enhance_your_calm(ssl) end}},
+      {"TCP: immediate teardown when peer closes right after GOAWAY(ENHANCE_YOUR_CALM)",
+       {timeout, 30, fun() -> close_after_enhance_your_calm(gen_tcp) end}},
+      {"TLS: immediate teardown when peer closes before closing(enter) set_active",
+       {timeout, 30, fun() -> close_before_closing_enter(ssl) end}},
+      {"TCP: immediate teardown when peer closes before closing(enter) set_active",
+       {timeout, 30, fun() -> close_before_closing_enter(gen_tcp) end}},
+      {"TLS: immediate teardown when peer closes right after trailing data in closing",
+       {timeout, 30, fun() -> close_during_closing_drain(ssl) end}},
+      {"TCP: immediate teardown when peer closes right after trailing data in closing",
+       {timeout, 30, fun() -> close_during_closing_drain(gen_tcp) end}},
       {"client close returns promptly when the server keeps its socket",
        {timeout, 30, fun client_close/0}}]}.
 
@@ -86,6 +103,176 @@ close_after_connection_error(T) ->
     after
         stop_relay(Relay),
         h2:stop_server(Ref)
+    end.
+
+%% Peer floods PING frames (RFC 9113 §10.5), reads GOAWAY(ENHANCE_YOUR_CALM),
+%% and immediately closes its socket. On TLS, the peer's close often arrives
+%% before closing(enter, ...) calls set_active/2, making ssl:setopts/2 return
+%% {error, closed} with no {ssl_closed, Socket} ever delivered. Run a small
+%% concurrent wave so the race is hit reliably on both transports and every
+%% connection (h2_connection + owner) tears down well under ?CLOSE_TIMEOUT_MS.
+close_after_enhance_your_calm(T) ->
+    Parent = self(),
+    Handler = fun(Conn, StreamId, _M, _P, _H) ->
+                      ok = h2:set_stream_handler(Conn, StreamId, Parent),
+                      Parent ! {conn_ready, Conn}
+              end,
+    {ok, Ref} = start_server(T, Handler, #{}),
+    Port = h2:server_port(Ref),
+    Workers = 16,
+    PingFlood = lists:duplicate(45, h2_frame:encode(h2_frame:ping(<<0:64>>))),
+    try
+        Pids = [spawn_link(fun() ->
+                    calm_worker(T, Port, PingFlood, Parent)
+                end) || _ <- lists:seq(1, Workers)],
+        Conns = [receive {conn_ready, C} -> C after 5000 -> error(no_request) end
+                 || _ <- lists:seq(1, Workers)],
+        Monitors = [monitor_conn_and_owner(C) || C <- Conns],
+        lists:foreach(fun(P) -> P ! go end, Pids),
+        %% Wait for every worker to observe GOAWAY(ENHANCE_YOUR_CALM) and close.
+        lists:foreach(fun(P) ->
+            receive
+                {worker_done, P, ok} -> ok;
+                {worker_done, P, Err} -> error(Err)
+            after 10000 ->
+                error(worker_timeout)
+            end
+        end, Pids),
+        T0 = now_ms(),
+        %% Every connection (and its linked server_connection_loop owner) must
+        %% notify {closed, _} and exit promptly, never parking for 5000 ms.
+        lists:foreach(fun({C, ConnRef, OwnerRefs}) ->
+            receive
+                {h2, C, {closed, _}} -> ok
+            after ?BOUND ->
+                error({conn_parked_in_closing, C, now_ms() - T0})
+            end,
+            await_down(ConnRef, C, T0),
+            lists:foreach(fun({OPid, ORef}) ->
+                await_down(ORef, OPid, T0)
+            end, OwnerRefs)
+        end, Monitors),
+        ?assert(now_ms() - T0 < ?BOUND)
+    after
+        h2:stop_server(Ref)
+    end.
+
+calm_worker(T, Port, PingFlood, Parent) ->
+    {ok, Sock} = connect(T, Port),
+    Headers = [{<<":method">>, <<"GET">>}, {<<":path">>, <<"/">>},
+               {<<":scheme">>, <<"https">>}, {<<":authority">>, <<"localhost">>}],
+    {Block, _} = h2_hpack:encode(Headers, h2_hpack:new_context()),
+    ok = T:send(Sock, [?PREFACE,
+                       h2_frame:encode(h2_frame:settings([])),
+                       h2_frame:encode(h2_frame:settings_ack()),
+                       h2_frame:encode(h2_frame:headers(1, Block, false))]),
+    receive go -> ok after 5000 -> error(no_go) end,
+    ok = T:send(Sock, PingFlood),
+    Result = case read_goaway_code(T, Sock, <<>>, now_ms() + 5000) of
+        {ok, ?ENHANCE_YOUR_CALM} -> ok;
+        Other -> {unexpected_goaway, Other}
+    end,
+    _ = T:close(Sock),
+    Parent ! {worker_done, self(), Result}.
+
+read_goaway_code(T, Sock, Buf, Deadline) ->
+    case h2_frame:decode(Buf) of
+        {ok, {goaway, _LastId, Code, _Debug}, _Rest} ->
+            {ok, Code};
+        {ok, _OtherFrame, Rest} ->
+            read_goaway_code(T, Sock, Rest, Deadline);
+        {more, _} ->
+            Rem = Deadline - now_ms(),
+            case Rem > 0 andalso T:recv(Sock, 0, Rem) of
+                {ok, Data} ->
+                    read_goaway_code(T, Sock, <<Buf/binary, Data/binary>>, Deadline);
+                Err ->
+                    {recv_error, Err}
+            end;
+        {error, Reason} ->
+            {decode_error, Reason}
+    end.
+
+%% Peer triggers GOAWAY(ENHANCE_YOUR_CALM) via an RST_STREAM flood (zero prior
+%% server writes) and closes immediately without waiting for GOAWAY, so the
+%% peer close arrives before closing(enter, ...) calls set_active/2.
+close_before_closing_enter(T) ->
+    Self = self(),
+    Handler = fun(Conn, StreamId, _M, _P, _H) ->
+                      ok = h2:set_stream_handler(Conn, StreamId, Self),
+                      Self ! {conn_ready, Conn}
+              end,
+    {ok, Ref} = start_server(T, Handler, #{}),
+    Port = h2:server_port(Ref),
+    %% 205 RST_STREAM frames exceed the 100/s limit even across a 1 s tick.
+    RstFlood = lists:duplicate(205, h2_frame:encode(h2_frame:rst_stream(1, cancel))),
+    try
+        lists:foreach(fun(_) ->
+            {ok, Sock} = connect(T, Port),
+            Headers = [{<<":method">>, <<"GET">>}, {<<":path">>, <<"/">>},
+                       {<<":scheme">>, <<"https">>}, {<<":authority">>, <<"localhost">>}],
+            {Block, _} = h2_hpack:encode(Headers, h2_hpack:new_context()),
+            ok = T:send(Sock, [?PREFACE,
+                               h2_frame:encode(h2_frame:settings([])),
+                               h2_frame:encode(h2_frame:settings_ack()),
+                               h2_frame:encode(h2_frame:headers(1, Block, false))]),
+            Conn = receive {conn_ready, C} -> C after 5000 -> error(no_request) end,
+            {Conn, ConnRef, OwnerRefs} = monitor_conn_and_owner(Conn),
+            ok = T:send(Sock, RstFlood),
+            T0 = now_ms(),
+            ok = T:close(Sock),
+            assert_closed_within(Conn, T0),
+            await_down(ConnRef, Conn, T0),
+            lists:foreach(fun({OPid, ORef}) ->
+                await_down(ORef, OPid, T0)
+            end, OwnerRefs)
+        end, lists:seq(1, 5))
+    after
+        h2:stop_server(Ref)
+    end.
+
+%% Peer sends trailing data while the server is in closing and immediately
+%% closes its socket (without waiting for the server to finish draining), so
+%% closing(info, {tcp|ssl, Socket, _Data}, State) sees set_active/2 fail.
+close_during_closing_drain(T) ->
+    lists:foreach(fun(_) ->
+        {Ref, Relay, Sock, Conn} = server_with_stream(T),
+        try
+            {Conn, ConnRef, OwnerRefs} = monitor_conn_and_owner(Conn),
+            hold_down(Relay),
+            ok = T:send(Sock, <<4:24, 8:8, 0:8, 0:1, 0:31, 0:32>>),
+            ok = wait_state(Conn, closing, 100),
+            %% Send trailing frames and close immediately back-to-back.
+            ok = T:send(Sock, lists:duplicate(4, h2_frame:encode(h2_frame:ping(<<0:64>>)))),
+            T0 = now_ms(),
+            ok = T:close(Sock),
+            assert_closed_within(Conn, T0),
+            await_down(ConnRef, Conn, T0),
+            lists:foreach(fun({OPid, ORef}) ->
+                await_down(ORef, OPid, T0)
+            end, OwnerRefs)
+        after
+            stop_relay(Relay),
+            h2:stop_server(Ref)
+        end
+    end, lists:seq(1, 5)).
+
+monitor_conn_and_owner(Conn) ->
+    ConnRef = monitor(process, Conn),
+    Owners = case process_info(Conn, links) of
+        {links, Links} -> [P || P <- Links, is_pid(P)];
+        undefined -> []
+    end,
+    ?assertNotEqual([], Owners),
+    OwnerRefs = [{P, monitor(process, P)} || P <- Owners],
+    {Conn, ConnRef, OwnerRefs}.
+
+await_down(MRef, Pid, T0) ->
+    receive
+        {'DOWN', MRef, process, Pid, _} ->
+            ?assert(now_ms() - T0 < ?BOUND)
+    after ?BOUND ->
+        error({process_still_alive, Pid, now_ms() - T0})
     end.
 
 %% A raw TLS server that completes the h2 handshake, behind a relay that then
