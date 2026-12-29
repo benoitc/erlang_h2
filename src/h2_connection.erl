@@ -2387,15 +2387,15 @@ handle_send_request(From, Method, Path, Headers, EndStream,
             {keep_state, mark_stream_blocked(State),
              [{reply, From, {error, max_streams_exceeded}}]};
         ok ->
-            Host = proplists:get_value(<<"host">>, Headers),
-            case Method =:= <<"CONNECT">> andalso Host =:= undefined of
-                true ->
+            case extract_request_host(Headers) of
+                {error, _} = HostErr ->
+                    {keep_state, State, [{reply, From, HostErr}]};
+                {ok, undefined, _} when Method =:= <<"CONNECT">> ->
                     %% RFC 7540 §8.3: CONNECT carries :authority.
                     {keep_state, State, [{reply, From, {error, missing_authority}}]};
-                false ->
+                {ok, Host, RestHeaders} ->
                     AllHeaders = request_pseudo_headers(Method, Path, Scheme, Host)
-                                 ++ lists:filter(fun({N, _}) -> N =/= <<"host">> end,
-                                                 Headers),
+                                 ++ RestHeaders,
                     case check_outbound(request, AllHeaders, State) of
                         {error, _} = Err ->
                             {keep_state, State, [{reply, From, Err}]};
@@ -2408,6 +2408,21 @@ handle_send_request(From, Method, Path, Headers, EndStream,
     end;
 handle_send_request(From, _Method, _Path, _Headers, _EndStream, State) ->
     {keep_state, State, [{reply, From, {error, not_client}}]}.
+
+%% Extract at most one `host' header for translation into `:authority'.
+%% RFC 9110 §5.2, §7.2 / RFC 9113 §8.3.1: duplicate or conflicting Host fields
+%% are malformed and must not be silently dropped.
+extract_request_host(Headers) ->
+    extract_request_host(Headers, undefined, []).
+
+extract_request_host([], Host, Acc) ->
+    {ok, Host, lists:reverse(Acc)};
+extract_request_host([{<<"host">>, V} | Rest], undefined, Acc) ->
+    extract_request_host(Rest, V, Acc);
+extract_request_host([{<<"host">>, _} | _], _Host, _Acc) ->
+    {error, protocol_error};
+extract_request_host([H | Rest], Host, Acc) ->
+    extract_request_host(Rest, Host, [H | Acc]).
 
 %% Pseudo-headers of a request built from method, path and the `host' header.
 %% RFC 7540 §8.3: CONNECT omits :scheme and :path. For the other methods

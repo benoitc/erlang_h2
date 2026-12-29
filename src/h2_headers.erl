@@ -72,26 +72,49 @@ parse_content_length([{<<"content-length">>, _} | _], _Prev) ->
 parse_content_length([_ | Rest], Acc) ->
     parse_content_length(Rest, Acc).
 
-parse_nonneg_integer(Bin) ->
-    try binary_to_integer(Bin) of
-        N when N >= 0 -> {ok, N};
-        _ -> error
-    catch
-        _:_ -> error
-    end.
+%% RFC 9110 §8.6: Content-Length = 1*DIGIT (strict ASCII decimal digits only;
+%% signs such as "+1" or "-1", whitespace, and empty values are malformed).
+parse_nonneg_integer(<<>>) ->
+    error;
+parse_nonneg_integer(Bin) when is_binary(Bin) ->
+    parse_decimal_digits(Bin, 0);
+parse_nonneg_integer(_) ->
+    error.
 
-%% Validate an initial request/response HEADERS block per RFC 9113 §8.2-§8.3
-%% and RFC 8441 §4 in a single pass over Headers.
+parse_decimal_digits(<<>>, Acc) ->
+    {ok, Acc};
+parse_decimal_digits(<<C, Rest/binary>>, Acc) when C >= $0, C =< $9 ->
+    parse_decimal_digits(Rest, Acc * 10 + (C - $0));
+parse_decimal_digits(_, _) ->
+    error.
+
+is_valid_content_length(<<>>) ->
+    false;
+is_valid_content_length(Bin) when is_binary(Bin) ->
+    is_decimal_digits(Bin);
+is_valid_content_length(_) ->
+    false.
+
+is_decimal_digits(<<>>) ->
+    true;
+is_decimal_digits(<<C, Rest/binary>>) when C >= $0, C =< $9 ->
+    is_decimal_digits(Rest);
+is_decimal_digits(_) ->
+    false.
+
+%% Validate an initial request/response HEADERS block per RFC 9113 §8.2-§8.3,
+%% RFC 9110 §5.2/§7.2/§8.6 and RFC 8441 §4 in a single pass over Headers.
 %% Checks: pseudo-header order/set/duplicates, lowercase header names,
 %% forbidden value bytes and leading/trailing whitespace, connection-specific
-%% headers, TE header restriction, :path syntax (requests), :authority
-%% userinfo and :authority vs Host consistency (requests).
+%% headers, TE header restriction, Content-Length syntax/consistency, :path
+%% syntax (requests), :authority userinfo, singleton Host and :authority vs
+%% Host consistency (requests).
 validate_initial_headers(server, Headers) ->
     validate_request_headers(Headers, pseudo,
                              undefined, undefined, undefined,
-                             undefined, undefined, undefined, false);
+                             undefined, undefined, undefined, false, undefined);
 validate_initial_headers(client, Headers) ->
-    validate_response_headers(Headers, pseudo, false, false).
+    validate_response_headers(Headers, pseudo, false, false, undefined).
 
 %% Validate a trailing HEADERS block per RFC 9113 §8.1:
 %% MUST have END_STREAM, MUST NOT contain any pseudo-header, and must satisfy
@@ -102,82 +125,104 @@ validate_trailers(_Headers, false) ->
     {error, protocol_error}.
 
 %% Single-pass validator for request HEADERS (RFC 9113 §8.2, §8.3.1, §8.5;
-%% RFC 8441 §4).
+%% RFC 9110 §5.2, §7.2, §8.6; RFC 8441 §4).
 validate_request_headers([], _Phase, Method, Scheme, Path, Authority, Protocol,
-                         Host, _HasTE) ->
+                         Host, _HasTE, _CL) ->
     validate_request_pseudos(Method, Scheme, Path, Authority, Protocol, Host);
 validate_request_headers([{<<":method">>, Value} | Rest], pseudo,
-                         undefined, Scheme, Path, Authority, Protocol, Host, HasTE) ->
+                         undefined, Scheme, Path, Authority, Protocol, Host, HasTE, CL) ->
     case bad_value(Value) of
         true  -> {error, protocol_error};
         false -> validate_request_headers(Rest, pseudo, Value, Scheme, Path,
-                                          Authority, Protocol, Host, HasTE)
+                                          Authority, Protocol, Host, HasTE, CL)
     end;
 validate_request_headers([{<<":scheme">>, Value} | Rest], pseudo,
-                         Method, undefined, Path, Authority, Protocol, Host, HasTE) ->
+                         Method, undefined, Path, Authority, Protocol, Host, HasTE, CL) ->
     case bad_value(Value) of
         true  -> {error, protocol_error};
         false -> validate_request_headers(Rest, pseudo, Method, Value, Path,
-                                          Authority, Protocol, Host, HasTE)
+                                          Authority, Protocol, Host, HasTE, CL)
     end;
 validate_request_headers([{<<":path">>, Value} | Rest], pseudo,
-                         Method, Scheme, undefined, Authority, Protocol, Host, HasTE) ->
+                         Method, Scheme, undefined, Authority, Protocol, Host, HasTE, CL) ->
     case bad_value(Value) of
         true  -> {error, protocol_error};
         false -> validate_request_headers(Rest, pseudo, Method, Scheme, Value,
-                                          Authority, Protocol, Host, HasTE)
+                                          Authority, Protocol, Host, HasTE, CL)
     end;
 validate_request_headers([{<<":authority">>, Value} | Rest], pseudo,
-                         Method, Scheme, Path, undefined, Protocol, Host, HasTE) ->
+                         Method, Scheme, Path, undefined, Protocol, Host, HasTE, CL) ->
     %% RFC 9113 §8.3.1: `:authority` MUST NOT include the deprecated userinfo
     %% subcomponent.
     case bad_value(Value) orelse binary:match(Value, <<"@">>) =/= nomatch of
         true  -> {error, protocol_error};
         false -> validate_request_headers(Rest, pseudo, Method, Scheme, Path,
-                                          Value, Protocol, Host, HasTE)
+                                          Value, Protocol, Host, HasTE, CL)
     end;
 validate_request_headers([{<<":protocol">>, Value} | Rest], pseudo,
-                         Method, Scheme, Path, Authority, undefined, Host, HasTE) ->
+                         Method, Scheme, Path, Authority, undefined, Host, HasTE, CL) ->
     case bad_value(Value) of
         true  -> {error, protocol_error};
         false -> validate_request_headers(Rest, pseudo, Method, Scheme, Path,
-                                          Authority, Value, Host, HasTE)
+                                          Authority, Value, Host, HasTE, CL)
     end;
 validate_request_headers([{<<$:, _/binary>>, _} | _], _Phase,
-                         _Method, _Scheme, _Path, _Authority, _Protocol, _Host, _HasTE) ->
+                         _Method, _Scheme, _Path, _Authority, _Protocol, _Host, _HasTE, _CL) ->
     %% Pseudo-header after regular header, duplicate pseudo-header, or
     %% unknown/forbidden pseudo-header.
     {error, protocol_error};
 validate_request_headers([{<<>>, _} | _], _Phase,
-                         _Method, _Scheme, _Path, _Authority, _Protocol, _Host, _HasTE) ->
+                         _Method, _Scheme, _Path, _Authority, _Protocol, _Host, _HasTE, _CL) ->
     {error, protocol_error};
 validate_request_headers([{<<"te">>, <<"trailers">>} | Rest], _Phase,
-                         Method, Scheme, Path, Authority, Protocol, Host, false) ->
+                         Method, Scheme, Path, Authority, Protocol, Host, false, CL) ->
     validate_request_headers(Rest, regular, Method, Scheme, Path,
-                             Authority, Protocol, Host, true);
+                             Authority, Protocol, Host, true, CL);
 validate_request_headers([{<<"te">>, _} | _], _Phase,
-                         _Method, _Scheme, _Path, _Authority, _Protocol, _Host, _HasTE) ->
+                         _Method, _Scheme, _Path, _Authority, _Protocol, _Host, _HasTE, _CL) ->
     %% RFC 9113 §8.2.2: TE is only allowed with the exact value "trailers"
     %% (and not duplicated).
     {error, protocol_error};
 validate_request_headers([{<<"host">>, Value} | Rest], _Phase,
-                         Method, Scheme, Path, Authority, Protocol, Host0, HasTE) ->
+                         Method, Scheme, Path, Authority, Protocol, undefined, HasTE, CL) ->
     case bad_value(Value) of
         true ->
             {error, protocol_error};
         false ->
-            Host = case Host0 of undefined -> Value; _ -> Host0 end,
             validate_request_headers(Rest, regular, Method, Scheme, Path,
-                                     Authority, Protocol, Host, HasTE)
+                                     Authority, Protocol, Value, HasTE, CL)
     end;
+validate_request_headers([{<<"host">>, _} | _], _Phase,
+                         _Method, _Scheme, _Path, _Authority, _Protocol, _Host, _HasTE, _CL) ->
+    %% RFC 9110 §5.2, §7.2 / RFC 9113 §8.3.1: Host is a singleton request field;
+    %% duplicate or conflicting Host fields are malformed.
+    {error, protocol_error};
+validate_request_headers([{<<"content-length">>, Value} | Rest], _Phase,
+                         Method, Scheme, Path, Authority, Protocol, Host, HasTE, undefined) ->
+    case is_valid_content_length(Value) of
+        true ->
+            validate_request_headers(Rest, regular, Method, Scheme, Path,
+                                     Authority, Protocol, Host, HasTE, Value);
+        false ->
+            {error, protocol_error}
+    end;
+validate_request_headers([{<<"content-length">>, Value} | Rest], _Phase,
+                         Method, Scheme, Path, Authority, Protocol, Host, HasTE, Value) ->
+    %% RFC 9110 §8.6 / RFC 9113 §8.1.1: identical duplicate Content-Length
+    %% values collapse into one.
+    validate_request_headers(Rest, regular, Method, Scheme, Path,
+                             Authority, Protocol, Host, HasTE, Value);
+validate_request_headers([{<<"content-length">>, _} | _], _Phase,
+                         _Method, _Scheme, _Path, _Authority, _Protocol, _Host, _HasTE, _CL) ->
+    {error, protocol_error};
 validate_request_headers([{Name, Value} | Rest], _Phase,
-                         Method, Scheme, Path, Authority, Protocol, Host, HasTE) ->
+                         Method, Scheme, Path, Authority, Protocol, Host, HasTE, CL) ->
     case is_banned_conn_header(Name)
          orelse not valid_name_bytes(Name)
          orelse bad_value(Value) of
         true  -> {error, protocol_error};
         false -> validate_request_headers(Rest, regular, Method, Scheme, Path,
-                                          Authority, Protocol, Host, HasTE)
+                                          Authority, Protocol, Host, HasTE, CL)
     end.
 
 validate_request_pseudos(undefined, _Scheme, _Path, _Authority, _Protocol, _Host) ->
@@ -240,30 +285,43 @@ check_host_consistency(Authority, Host) ->
         false -> {error, protocol_error}
     end.
 
-%% Single-pass validator for response HEADERS (RFC 9113 §8.2, §8.3.2).
-validate_response_headers([], _Phase, true, _HasTE) ->
+%% Single-pass validator for response HEADERS (RFC 9113 §8.2, §8.3.2;
+%% RFC 9110 §8.6).
+validate_response_headers([], _Phase, true, _HasTE, _CL) ->
     ok;
-validate_response_headers([], _Phase, false, _HasTE) ->
+validate_response_headers([], _Phase, false, _HasTE, _CL) ->
     {error, protocol_error};
-validate_response_headers([{<<":status">>, Value} | Rest], pseudo, false, HasTE) ->
+validate_response_headers([{<<":status">>, Value} | Rest], pseudo, false, HasTE, CL) ->
     case bad_value(Value) of
         true  -> {error, protocol_error};
-        false -> validate_response_headers(Rest, pseudo, true, HasTE)
+        false -> validate_response_headers(Rest, pseudo, true, HasTE, CL)
     end;
-validate_response_headers([{<<$:, _/binary>>, _} | _], _Phase, _HasStatus, _HasTE) ->
+validate_response_headers([{<<$:, _/binary>>, _} | _], _Phase, _HasStatus, _HasTE, _CL) ->
     {error, protocol_error};
-validate_response_headers([{<<>>, _} | _], _Phase, _HasStatus, _HasTE) ->
+validate_response_headers([{<<>>, _} | _], _Phase, _HasStatus, _HasTE, _CL) ->
     {error, protocol_error};
-validate_response_headers([{<<"te">>, <<"trailers">>} | Rest], _Phase, HasStatus, false) ->
-    validate_response_headers(Rest, regular, HasStatus, true);
-validate_response_headers([{<<"te">>, _} | _], _Phase, _HasStatus, _HasTE) ->
+validate_response_headers([{<<"te">>, <<"trailers">>} | Rest], _Phase, HasStatus, false, CL) ->
+    validate_response_headers(Rest, regular, HasStatus, true, CL);
+validate_response_headers([{<<"te">>, _} | _], _Phase, _HasStatus, _HasTE, _CL) ->
     {error, protocol_error};
-validate_response_headers([{Name, Value} | Rest], _Phase, HasStatus, HasTE) ->
+validate_response_headers([{<<"content-length">>, Value} | Rest], _Phase,
+                          HasStatus, HasTE, undefined) ->
+    case is_valid_content_length(Value) of
+        true  -> validate_response_headers(Rest, regular, HasStatus, HasTE, Value);
+        false -> {error, protocol_error}
+    end;
+validate_response_headers([{<<"content-length">>, Value} | Rest], _Phase,
+                          HasStatus, HasTE, Value) ->
+    validate_response_headers(Rest, regular, HasStatus, HasTE, Value);
+validate_response_headers([{<<"content-length">>, _} | _], _Phase,
+                          _HasStatus, _HasTE, _CL) ->
+    {error, protocol_error};
+validate_response_headers([{Name, Value} | Rest], _Phase, HasStatus, HasTE, CL) ->
     case is_banned_conn_header(Name)
          orelse not valid_name_bytes(Name)
          orelse bad_value(Value) of
         true  -> {error, protocol_error};
-        false -> validate_response_headers(Rest, regular, HasStatus, HasTE)
+        false -> validate_response_headers(Rest, regular, HasStatus, HasTE, CL)
     end.
 
 %% Single-pass validator for trailer HEADERS (RFC 9113 §8.1, §8.2).
@@ -481,9 +539,23 @@ parse_content_length_test_() ->
      %% Non-numeric.
      ?_assertEqual({error, protocol_error},
                    parse_content_length([{<<"content-length">>, <<"abc">>}])),
-     %% Negative.
+     %% Negative and signed values (RFC 9110 §8.6 requires 1*DIGIT).
      ?_assertEqual({error, protocol_error},
-                   parse_content_length([{<<"content-length">>, <<"-1">>}]))].
+                   parse_content_length([{<<"content-length">>, <<"-1">>}])),
+     ?_assertEqual({error, protocol_error},
+                   parse_content_length([{<<"content-length">>, <<"+1">>}])),
+     ?_assertEqual({error, protocol_error},
+                   parse_content_length([{<<"content-length">>, <<"+0">>}])),
+     ?_assertEqual({error, protocol_error},
+                   parse_content_length([{<<"content-length">>, <<>>}])),
+     ?_assertEqual({ok, 0}, parse_nonneg_integer(<<"0">>)),
+     ?_assertEqual({ok, 42}, parse_nonneg_integer(<<"42">>)),
+     ?_assertEqual(error, parse_nonneg_integer(<<"+1">>)),
+     ?_assertEqual(error, parse_nonneg_integer(<<"-0">>)),
+     ?_assertEqual(error, parse_nonneg_integer(<<>>)),
+     ?_assert(is_valid_content_length(<<"0">>)),
+     ?_assertNot(is_valid_content_length(<<"+1">>)),
+     ?_assertNot(is_valid_content_length(<<>>))].
 
 header_value_validation_test_() ->
     [?_assertEqual({error, protocol_error},
