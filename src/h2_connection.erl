@@ -3340,10 +3340,10 @@ handle_cancel_stream(From, StreamId, ErrorCode, #state{streams = Streams} = Stat
 %%   - Complete response already committed (including buffered pending_end_stream
 %%     or deferred pending_trailers): leave intact so it drains cleanly.
 %%   - Incomplete response with final headers already sent (open or
-%%     half_closed_remote, no pending END_STREAM or trailers): emit
-%%     RST_STREAM(INTERNAL_ERROR) via send_rst_stream (not counted against
-%%     peer-abuse MadeYouReset budgets) and close the stream so its concurrency
-%%     slot and buffers are released immediately.
+%%     half_closed_remote, no pending END_STREAM or trailers): emit a checked
+%%     RST_STREAM(INTERNAL_ERROR) write (not counted against peer-abuse
+%%     MadeYouReset budgets) and close the stream only if the write succeeds;
+%%     propagate transport errors through send_failed/3.
 %%   - Already closed, half_closed_local, or unknown stream: no-op.
 handle_handler_crash(From, StreamId, #state{mode = server, streams = Streams,
                                             encode_context = EncCtx} = State) ->
@@ -3354,9 +3354,7 @@ handle_handler_crash(From, StreamId, #state{mode = server, streams = Streams,
             AllHeaders = [{<<":status">>, <<"500">>}],
             case check_outbound(response, AllHeaders, State) of
                 {error, _} ->
-                    send_rst_stream(StreamId, internal_error, State),
-                    State1 = close_stream(StreamId, rst, State),
-                    {keep_state, State1, [{reply, From, ok}]};
+                    handler_crash_reset(From, StreamId, State);
                 ok ->
                     {HeaderBlock, EncCtx1} = h2_hpack:encode(AllHeaders, EncCtx),
                     NoContent = h2_headers:no_content_status(ReqMethod, 500),
@@ -3391,14 +3389,26 @@ handle_handler_crash(From, StreamId, #state{mode = server, streams = Streams,
         {ok, #stream{state = StreamState, response_seen_final = true,
                      pending_end_stream = false, pending_trailers = undefined}}
           when StreamState == open; StreamState == half_closed_remote ->
-            send_rst_stream(StreamId, internal_error, State),
-            State1 = close_stream(StreamId, rst, State),
-            {keep_state, State1, [{reply, From, ok}]};
+            handler_crash_reset(From, StreamId, State);
         _ ->
             {keep_state, State, [{reply, From, ok}]}
     end;
 handle_handler_crash(From, _StreamId, State) ->
     {keep_state, State, [{reply, From, {error, not_server}}]}.
+
+%% Checked RST_STREAM(INTERNAL_ERROR) write for server handler-crash recovery.
+%% Does not touch sent_rst_flood (application handler crashes are not peer
+%% abuse). Closes the stream only after the transport write succeeds; on write
+%% error, propagates the original reason through send_failed/3 so the
+%% connection stops and all parked blocking senders settle once.
+handler_crash_reset(From, StreamId, State) ->
+    case send_frame(h2_frame:rst_stream(StreamId, internal_error), State) of
+        ok ->
+            State1 = close_stream(StreamId, rst, State),
+            {keep_state, State1, [{reply, From, ok}]};
+        {error, SendReason} ->
+            send_failed(From, SendReason, State)
+    end.
 
 handle_set_stream_handler(From, StreamId, Pid, Opts, #state{streams = Streams} = State) ->
     case maps:find(StreamId, Streams) of
@@ -5124,4 +5134,110 @@ settings_and_conn_wu_multi_trailer_healthy_test() ->
             h2_fault_transport:stop(FaultSock)
         end
     end, [settings, conn_wu]).
+
+%% Handler-crash recovery: checked RST_STREAM(INTERNAL_ERROR) write for both
+%% reset branches (incomplete final response AND pre-headers with
+%% peer_max_header_list_size = 0 preventing 500). Covers:
+%%   - Transport failures (`timeout` and `closed`): stops connection via
+%%     send_failed/3, replies `{error, Reason}` to caller, settles unrelated
+%%     infinity-blocking waiter (and any waiter on the crashed stream) once with
+%%     `{error, Reason}`, never increments MadeYouReset `sent_rst_flood`.
+%%   - Successful controls (`ok`): closes crashed stream, decrements active
+%%     counts, keeps unrelated parked waiter intact, does not increment
+%%     `sent_rst_flood`.
+handler_crash_rst_write_failure_and_success_test() ->
+    ExpectedRst = <<4:24, ?RST_STREAM:8, 0:8, 0:1, 1:31, 2:32>>,
+    Branches = [incomplete_response, max_header_list_zero],
+    MkState = fun(FaultSock, Branch, Tag1, T1, Tag3) ->
+        S0 = fault_test_state(FaultSock, 65535),
+        S0a = case Branch of
+            incomplete_response -> S0;
+            max_header_list_zero -> S0#state{peer_max_header_list_size = 0}
+        end,
+        St1 = case Branch of
+            incomplete_response ->
+                #stream{id = 1, state = half_closed_remote, window_size = 0,
+                        recv_window_size = 65535, send_buffer = <<"partial">>,
+                        pending_end_stream = false, response_seen_final = true,
+                        send_waiters = [{{self(), Tag1}, T1}]};
+            max_header_list_zero ->
+                #stream{id = 1, state = half_closed_remote, window_size = 65535,
+                        recv_window_size = 65535, response_seen_final = false,
+                        request_method = <<"GET">>}
+        end,
+        %% Unrelated stream 3 with an infinity-blocking send_data waiter.
+        St3 = #stream{id = 3, state = open, window_size = 0,
+                      recv_window_size = 65535, send_buffer = <<"unrelated">>,
+                      pending_end_stream = false, response_seen_final = true,
+                      send_waiters = [{{self(), Tag3}, undefined}]},
+        S1 = case Branch of
+            incomplete_response -> enqueue_send(1, St1, put_stream(1, St1, S0a));
+            max_header_list_zero -> put_stream(1, St1, S0a)
+        end,
+        enqueue_send(3, St3, put_stream(3, St3, S1))
+    end,
+
+    %% (a) Failure cases: `{error, timeout}` and `{error, closed}` on both branches.
+    lists:foreach(fun({Branch, Reason}) ->
+        FaultSock = h2_fault_transport:start([{error, Reason}]),
+        try
+            Tag1 = make_ref(), Tag3 = make_ref(),
+            T1 = erlang:start_timer(5000, self(), send_timeout),
+            State = MkState(FaultSock, Branch, Tag1, T1, Tag3),
+            From = {self(), make_ref()},
+            {stop_and_reply, {shutdown, {send_failed, Reason}}, Replies, SOut} =
+                handle_handler_crash(From, 1, State),
+            ?assertEqual([{reply, From, {error, Reason}}], Replies),
+            ?assertEqual([ExpectedRst], h2_fault_transport:writes(FaultSock)),
+            %% Unrelated infinity-blocking waiter settled exactly once.
+            ?assertEqual([{error, Reason}], drain_tag_replies(Tag3)),
+            %% Crashed stream's waiter (if present) settled exactly once, timer cancelled.
+            case Branch of
+                incomplete_response ->
+                    ?assertEqual([{error, Reason}], drain_tag_replies(Tag1)),
+                    ?assertEqual(false, erlang:read_timer(T1));
+                max_header_list_zero ->
+                    _ = cancel_timer(T1),
+                    ?assertEqual([], drain_tag_replies(Tag1))
+            end,
+            %% Handler crashes MUST NOT count against MadeYouReset peer-abuse budget.
+            ?assertEqual({0, 0}, SOut#state.sent_rst_flood)
+        after
+            h2_fault_transport:stop(FaultSock)
+        end
+    end, [{B, R} || B <- Branches, R <- [timeout, closed]]),
+
+    %% (b) Successful controls: RST_STREAM write returns `ok` on both branches.
+    lists:foreach(fun(Branch) ->
+        FaultSock = h2_fault_transport:start([ok]),
+        try
+            Tag1 = make_ref(), Tag3 = make_ref(),
+            T1 = erlang:start_timer(5000, self(), send_timeout),
+            State = MkState(FaultSock, Branch, Tag1, T1, Tag3),
+            From = {self(), make_ref()},
+            {keep_state, SOut, Replies} = handle_handler_crash(From, 1, State),
+            ?assertEqual([{reply, From, ok}], Replies),
+            ?assertEqual([ExpectedRst], h2_fault_transport:writes(FaultSock)),
+            %% Stream 1 closed, concurrency slot released (2 -> 1), send_queue bounded.
+            ?assertMatch(#stream{state = closed, closed_reason = rst},
+                         maps:get(1, SOut#state.streams)),
+            ?assertEqual(1, SOut#state.active_stream_count),
+            ?assertEqual(1, SOut#state.peer_active_stream_count),
+            assert_send_queue_invariant(SOut),
+            ?assertEqual([3], gb_trees:values(SOut#state.send_queue)),
+            %% Stream 1 waiter (if present) got stream_reset once; stream 3 still parked.
+            case Branch of
+                incomplete_response ->
+                    ?assertEqual([{error, stream_reset}], drain_tag_replies(Tag1)),
+                    ?assertEqual(false, erlang:read_timer(T1));
+                max_header_list_zero ->
+                    _ = cancel_timer(T1),
+                    ?assertEqual([], drain_tag_replies(Tag1))
+            end,
+            ?assertEqual([], drain_tag_replies(Tag3)),
+            ?assertEqual({0, 0}, SOut#state.sent_rst_flood)
+        after
+            h2_fault_transport:stop(FaultSock)
+        end
+    end, Branches).
 -endif.

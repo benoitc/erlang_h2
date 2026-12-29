@@ -126,9 +126,11 @@ costs nothing on the request path.
   `h2_connection`: sends `500` if no final response was sent yet (including
   after 1xx only), preserves any already-committed complete response (including
   buffered `pending_end_stream` or deferred trailers), resets an incomplete
-  response whose final headers were already sent with `RST_STREAM(INTERNAL_ERROR)`
-  via `send_rst_stream/3` (releasing its concurrency slot without counting
-  against MadeYouReset peer-abuse budgets), and ignores already-closed streams.
+  response whose final headers were already sent (or when `500` cannot fit the
+  peer's header list limit) with a checked `RST_STREAM(INTERNAL_ERROR)` write
+  (closing the stream and releasing its concurrency slot on success without
+  counting against MadeYouReset peer-abuse budgets, or stopping through
+  `send_failed/3` on transport error), and ignores already-closed streams.
 - **Never bypass the `gen_statem` mailbox.** Outbound response batching
   accumulates consecutive compatible `{respond, ...}` calls in `#state.out_batch_*`
   and flushes before any other event via `{next_event, EventType, Event}` (or
