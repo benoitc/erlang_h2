@@ -155,6 +155,14 @@ costs nothing on the request path.
   only `unacked_padding` if padding alone reaches threshold or empties the
   stream window; both are cleared cleanly on `manual -> auto` handoff and on
   remote `END_STREAM`.
+- **Check `set_active/2` in `closing`.** After sending a connection-error
+  `GOAWAY` (RFC 9113 §5.4.1, §6.8), `closing` half-closes the write side and
+  re-arms `{active, once}` so unread data drains and the peer sees `GOAWAY`
+  plus a clean FIN before `terminate/3` closes the socket. If `set_active/2`
+  returns `{error, _}` (on entering `closing` or after dropping trailing
+  `{tcp|ssl, Socket, _Data}`), the peer is already gone and no `tcp_closed` /
+  `ssl_closed` message will arrive, so the state stops immediately instead of
+  parking until `close_timeout`.
 
 ## Tests
 

@@ -1089,20 +1089,32 @@ goaway_received(EventType, Event, State) ->
 %% State: closing
 %% ============================================================================
 
-closing(enter, _OldState, #state{socket = Socket, transport = Transport, waiters = Waiters, goaway_error = ErrorCode} = State) ->
-    %% We entered `closing` after sending GOAWAY for a connection error.
-    %% Half-close the write side so the queued GOAWAY is flushed and the
-    %% peer observes a clean FIN; then keep reading to drain any in-flight
-    %% payload still sitting in the kernel recv buffer. A full close() with
-    %% unread data is what makes Linux send RST instead of FIN, and that is
-    %% what was masking our GOAWAY on the h2spec oversized-frame case
-    %% (RFC 9113 §4.2, §5.4). terminate/3 does the final close once the
+closing(enter, _OldState, #state{socket = Socket, transport = Transport,
+                                 waiters = Waiters, goaway_error = ErrorCode} = State) ->
+    %% We entered `closing` after sending GOAWAY for a connection error
+    %% (RFC 9113 §5.4.1, §6.8). Half-close the write side so the queued GOAWAY
+    %% is flushed and the peer observes a clean FIN; then keep reading to drain
+    %% any in-flight payload still sitting in the kernel recv buffer. A full
+    %% close() with unread data is what makes Linux send RST instead of FIN,
+    %% and that is what was masking our GOAWAY on the h2spec oversized-frame
+    %% case (RFC 9113 §4.2, §5.4). terminate/3 does the final close once the
     %% peer closes its end or the safety timer fires.
     _ = shutdown_write(Transport, Socket),
-    _ = set_active(Transport, Socket),
-    Timer = erlang:start_timer(?CLOSE_TIMEOUT_MS, self(), close_timeout),
     Replies = [{reply, From, {error, ErrorCode}} || From <- Waiters],
-    {keep_state, State#state{close_timer = Timer, waiters = []}, Replies};
+    State1 = State#state{waiters = []},
+    case set_active(Transport, Socket) of
+        ok ->
+            Timer = erlang:start_timer(?CLOSE_TIMEOUT_MS, self(), close_timeout),
+            {keep_state, State1#state{close_timer = Timer}, Replies};
+        {error, _} ->
+            %% Peer already closed (or the socket is gone): no tcp_closed /
+            %% ssl_closed message will arrive, so stop immediately instead of
+            %% parking for ?CLOSE_TIMEOUT_MS.
+            case Replies of
+                [] -> {stop, {shutdown, closed}, State1};
+                _  -> {stop_and_reply, {shutdown, closed}, Replies, State1}
+            end
+    end;
 
 closing(info, {tcp_closed, Socket}, #state{socket = Socket} = State) ->
     {stop, {shutdown, tcp_closed}, State};
@@ -1115,12 +1127,17 @@ closing(info, {timeout, Timer, close_timeout}, #state{close_timer = Timer} = Sta
 closing(info, {tcp, Socket, _Data}, #state{socket = Socket} = State) ->
     %% Drop incoming data, but keep reading: the socket is {active, once},
     %% so without re-arming it the peer's close would never be seen and the
-    %% connection would wait for close_timeout.
-    _ = set_active(gen_tcp, Socket),
-    {keep_state, State};
+    %% connection would wait for close_timeout. If re-arming fails, the
+    %% socket is already gone and no tcp_closed will arrive.
+    case set_active(gen_tcp, Socket) of
+        ok -> {keep_state, State};
+        {error, _} -> {stop, {shutdown, closed}, State}
+    end;
 closing(info, {ssl, Socket, _Data}, #state{socket = Socket} = State) ->
-    _ = set_active(ssl, Socket),
-    {keep_state, State};
+    case set_active(ssl, Socket) of
+        ok -> {keep_state, State};
+        {error, _} -> {stop, {shutdown, closed}, State}
+    end;
 closing(info, {tcp, _Socket, _Data}, State) ->
     {keep_state, State};
 closing(info, {ssl, _Socket, _Data}, State) ->
@@ -1159,7 +1176,7 @@ handle_data(StateName, Data, #state{buffer = Buffer, mode = Mode, preface_receiv
                         ok ->
                             {keep_state, State1};
                         {error, Reason} ->
-                            {stop, {shutdown, {socket_error, Reason}}, State1}
+                            stop_and_notify_waiters({shutdown, {socket_error, Reason}}, State1)
                     end;
                 {error, Reason} ->
                     State2 = send_goaway_frame(0, protocol_error, State1),
@@ -1210,7 +1227,7 @@ process_frames_1(StateName, #state{buffer = Buffer, local_max_frame_size = MaxFr
                     %% Determine the correct state based on connection conditions
                     determine_state_transition(StateName, State);
                 {error, Reason} ->
-                    {stop, {shutdown, {socket_error, Reason}}, State}
+                    stop_and_notify_waiters({shutdown, {socket_error, Reason}}, State)
             end;
         {error, {stream_error, StreamId, ErrorCode}, Rest} ->
             %% Frame-level decode error scoped to a single stream
@@ -4519,6 +4536,8 @@ close_socket(ssl, Socket) ->
 
 %% Stop the gen_statem with Reason, replying {error, Reason} to any waiters
 %% that called wait_connected before we reached the connected state.
+stop_and_notify_waiters(Reason, #state{waiters = []} = State) ->
+    {stop, Reason, State};
 stop_and_notify_waiters(Reason, #state{waiters = Waiters} = State) ->
     Replies = [{reply, From, {error, peel_reason(Reason)}} || From <- Waiters],
     {stop_and_reply, Reason, Replies, State#state{waiters = []}}.
@@ -5299,4 +5318,174 @@ handler_crash_rst_write_failure_and_success_test() ->
             h2_fault_transport:stop(FaultSock)
         end
     end, Branches).
+
+%% Helper to build a connected loopback socket pair for TCP or TLS unit tests.
+test_socket_pair(gen_tcp) ->
+    {ok, LS} = gen_tcp:listen(0, [binary, {active, false}, {reuseaddr, true}]),
+    {ok, Port} = inet:port(LS),
+    {ok, Client} = gen_tcp:connect("127.0.0.1", Port, [binary, {active, false}], 5000),
+    {ok, Server} = gen_tcp:accept(LS, 5000),
+    Cleanup = fun() ->
+        _ = gen_tcp:close(Server),
+        _ = gen_tcp:close(Client),
+        _ = gen_tcp:close(LS),
+        ok
+    end,
+    {Client, Server, Cleanup};
+test_socket_pair(ssl) ->
+    {ok, _} = application:ensure_all_started(ssl),
+    Dir = filename:join("/tmp", "h2_conn_closing_test_" ++ os:getpid()),
+    ok = filelib:ensure_dir(filename:join(Dir, "x")),
+    Cert = filename:join(Dir, "cert.pem"),
+    Key = filename:join(Dir, "key.pem"),
+    case filelib:is_regular(Cert) of
+        true -> ok;
+        false ->
+            _ = os:cmd(lists:flatten(io_lib:format(
+                "openssl req -x509 -newkey rsa:2048 -keyout ~s -out ~s -days 1 "
+                "-nodes -subj '/CN=localhost' 2>/dev/null", [Key, Cert]))),
+            ok
+    end,
+    {ok, LS} = ssl:listen(0, [binary, {active, false}, {reuseaddr, true},
+                              {certfile, Cert}, {keyfile, Key},
+                              {alpn_preferred_protocols, [<<"h2">>]}]),
+    {ok, {_, Port}} = ssl:sockname(LS),
+    Self = self(),
+    spawn_link(fun() ->
+        {ok, TS} = ssl:transport_accept(LS, 5000),
+        {ok, S} = ssl:handshake(TS, 5000),
+        ok = ssl:controlling_process(S, Self),
+        Self ! {tls_srv, S}
+    end),
+    {ok, Client} = ssl:connect("127.0.0.1", Port,
+                               [binary, {active, false}, {verify, verify_none},
+                                {alpn_advertised_protocols, [<<"h2">>]}], 5000),
+    Server = receive {tls_srv, S} -> S after 5000 -> error(no_tls_server) end,
+    Cleanup = fun() ->
+        _ = ssl:close(Server),
+        _ = ssl:close(Client),
+        _ = ssl:close(LS),
+        ok
+    end,
+    {Client, Server, Cleanup}.
+
+test_closing_state(Transport, Socket, Waiters) ->
+    #state{
+        mode = server,
+        socket = Socket,
+        transport = Transport,
+        owner = self(),
+        local_settings = h2_settings:default(),
+        peer_settings = h2_settings:default(),
+        encode_context = h2_hpack:new_context(),
+        decode_context = h2_hpack:new_context(),
+        streams = #{},
+        conn_window_size = 65535,
+        recv_conn_window_size = 65535,
+        goaway_sent = true,
+        goaway_error = enhance_your_calm,
+        waiters = Waiters
+    }.
+
+%% When set_active/2 returns {error, _} in closing(enter, ...) or
+%% closing(info, {tcp|ssl, Socket, _Data}, ...), h2_connection must stop
+%% immediately instead of parking for ?CLOSE_TIMEOUT_MS (5000 ms).
+%% When the socket is still open, closing(enter, ...) must still half-close
+%% and arm close_timer so GOAWAY is flushed cleanly (RFC 9113 §4.2, §5.4).
+closing_set_active_error_and_open_control_test() ->
+    lists:foreach(fun(Transport) ->
+        DataTag = case Transport of
+            gen_tcp -> tcp;
+            ssl -> ssl
+        end,
+        %% (a) Closed socket: closing(enter, ...) stops immediately without timer
+        %%     (both with no waiters and with a wait_connected waiter).
+        {Client1, Server1, Cleanup1} = test_socket_pair(Transport),
+        try
+            ok = Transport:close(Client1),
+            ok = Transport:close(Server1),
+            SNoWait = test_closing_state(Transport, Server1, []),
+            {stop, {shutdown, closed}, SOut1} =
+                closing(enter, connected, SNoWait),
+            ?assertEqual(undefined, SOut1#state.close_timer),
+            ?assertEqual([], SOut1#state.waiters),
+
+            From = {self(), make_ref()},
+            SWithWait = test_closing_state(Transport, Server1, [From]),
+            {stop_and_reply, {shutdown, closed},
+             [{reply, From, {error, enhance_your_calm}}], SOut2} =
+                closing(enter, connected, SWithWait),
+            ?assertEqual(undefined, SOut2#state.close_timer),
+            ?assertEqual([], SOut2#state.waiters),
+
+            %% (b) Closed socket in closing(info, {tcp|ssl, Socket, _Data}, ...):
+            %%     stops immediately instead of keeping state until close_timeout.
+            ?assertMatch({stop, {shutdown, closed}, _},
+                         closing(info, {DataTag, Server1, <<"trailing">>}, SNoWait))
+        after
+            Cleanup1()
+        end,
+
+        %% (c) Open socket control: closing(enter, ...) half-closes, arms
+        %%     close_timer, replies to waiters, and keeps state to drain.
+        {Client2, Server2, Cleanup2} = test_socket_pair(Transport),
+        try
+            From2 = {self(), make_ref()},
+            SOpen = test_closing_state(Transport, Server2, [From2]),
+            {keep_state, SOpenOut, [{reply, From2, {error, enhance_your_calm}}]} =
+                closing(enter, connected, SOpen),
+            ?assert(is_reference(SOpenOut#state.close_timer)),
+            ?assertEqual([], SOpenOut#state.waiters),
+            ok = cancel_timer(SOpenOut#state.close_timer),
+            %% Keep Client2 alive until after closing(enter, ...) ran.
+            _ = Client2
+        after
+            Cleanup2()
+        end
+    end, [gen_tcp, ssl]),
+
+    %% (d) TLS peer closes after passive delivery before closing(enter, ...):
+    %%     exact OTP 29 scenario where server socket was never locally closed,
+    %%     yet peer close makes ssl:shutdown(write) + ssl:setopts return {error, closed}.
+    {Client3, Server3, Cleanup3} = test_socket_pair(ssl),
+    try
+        ok = ssl:setopts(Server3, [{active, once}]),
+        ok = ssl:send(Client3, <<"ping">>),
+        receive {ssl, Server3, <<"ping">>} -> ok after 5000 -> error(no_ping) end,
+        ok = ssl:send(Server3, h2_frame:encode(h2_frame:goaway(0, enhance_your_calm, <<>>))),
+        {ok, _} = ssl:recv(Client3, 17, 5000),
+        ok = ssl:close(Client3),
+        timer:sleep(50),
+        S3 = test_closing_state(ssl, Server3, []),
+        {stop, {shutdown, closed}, S3Out} = closing(enter, connected, S3),
+        ?assertEqual(undefined, S3Out#state.close_timer)
+    after
+        Cleanup3()
+    end.
+
+%% When process_frames_1/2 hits {more, _} and set_active/2 fails on a dead
+%% socket while a wait_connected caller is parked, the waiter is replied to
+%% cleanly with {error, {socket_error, Reason}}.
+process_frames_set_active_error_notifies_waiters_test() ->
+    {Client, Server, Cleanup} = test_socket_pair(gen_tcp),
+    try
+        ok = gen_tcp:close(Client),
+        ok = gen_tcp:close(Server),
+        From = {self(), make_ref()},
+        S0 = (test_closing_state(gen_tcp, Server, [From]))#state{
+            mode = client,
+            buffer = <<0, 0, 1>>,
+            goaway_sent = false,
+            goaway_error = undefined
+        },
+        {stop_and_reply, {shutdown, {socket_error, Reason}},
+         [{reply, From, {error, {socket_error, Reason}}}], SOut} =
+            process_frames_1(settings, S0),
+        ?assertEqual([], SOut#state.waiters),
+        %% Without waiters, returns plain {stop, ...}.
+        ?assertMatch({stop, {shutdown, {socket_error, _}}, _},
+                     process_frames_1(settings, S0#state{waiters = []}))
+    after
+        Cleanup()
+    end.
 -endif.
