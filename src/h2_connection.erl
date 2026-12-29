@@ -4536,4 +4536,174 @@ batch_wire_bytes_accounting_test_() ->
          || Size <- [1, 128, 16383, 16384, 16385, 32768, 40000],
             Mfs <- [16384, 32768]],
     [?_assertEqual(0, data_frames_wire_bytes(0, 16384))] ++ DataChecks ++ HdrChecks.
+
+%% Build a minimal server #state{} backed by h2_fault_transport for
+%% deterministic multi-write failure-path tests (SETTINGS ACK ok -> DATA fail,
+%% DATA ok -> deferred trailer fail, batch fail -> fallback reply).
+fault_test_state(FaultSock, ConnWindow) ->
+    #state{
+        mode = server,
+        socket = FaultSock,
+        transport = h2_fault_transport,
+        owner = self(),
+        local_settings = h2_settings:default(),
+        peer_settings = h2_settings:default(),
+        encode_context = h2_hpack:new_context(),
+        decode_context = h2_hpack:new_context(),
+        streams = #{},
+        conn_window_size = ConnWindow,
+        recv_conn_window_size = 65535
+    }.
+
+drain_tag_replies(Tag) ->
+    drain_tag_replies(Tag, []).
+
+drain_tag_replies(Tag, Acc) ->
+    receive
+        {Tag, Reply} -> drain_tag_replies(Tag, [Reply | Acc])
+    after 20 ->
+        lists:reverse(Acc)
+    end.
+
+%% Distinguish (a) SETTINGS ACK failing before flush_send_buffers from
+%% (b) SETTINGS ACK succeeding followed by buffered DATA flush failing.
+%% In both cases parked waiters are settled with `{error, closed}' exactly once
+%% (zero duplicate replies, timers cancelled) and the connection stops.
+settings_ack_ok_then_buffered_data_write_fails_test() ->
+    %% (a) Write #1 (SETTINGS ACK) succeeds; write #2 (buffered DATA) fails.
+    FaultSock = h2_fault_transport:start([ok, {error, closed}]),
+    try
+        Tag1 = make_ref(),
+        Tag3 = make_ref(),
+        T1 = erlang:start_timer(5000, self(), send_timeout),
+        T3 = erlang:start_timer(5000, self(), send_timeout),
+        S0 = fault_test_state(FaultSock, 65535),
+        St1 = #stream{id = 1, state = half_closed_remote, window_size = 0,
+                      recv_window_size = 65535, send_buffer = <<"after-settings">>,
+                      pending_end_stream = true, response_seen_final = true,
+                      send_waiters = [{{self(), Tag1}, T1}]},
+        St3 = #stream{id = 3, state = open, window_size = 0,
+                      recv_window_size = 65535, send_buffer = <<"s3">>,
+                      pending_end_stream = false, response_seen_final = true,
+                      send_waiters = [{{self(), Tag3}, T3}]},
+        S1 = enqueue_send(1, St1, put_stream(1, St1, S0)),
+        S2 = enqueue_send(3, St3, put_stream(3, St3, S1)),
+        ?assertMatch({stop, {shutdown, {send_failed, closed}}, _},
+                     handle_frame(connected, h2_frame:settings([{4, 65535 * 2}]), S2)),
+        Writes = h2_fault_transport:writes(FaultSock),
+        ?assertEqual(2, length(Writes)),
+        [W1, W2] = Writes,
+        %% Write #1: SETTINGS ACK (len=0, type=4, flags=1, sid=0).
+        ?assertEqual(<<0:24, ?SETTINGS:8, ?FLAG_ACK:8, 0:1, 0:31>>, W1),
+        %% Write #2: buffered DATA for stream 1 (and stream 3 in batch).
+        <<_Len:24, ?DATA:8, _Flags:8, 0:1, 1:31, "after-settings", _/binary>> = W2,
+        %% Both parked waiters settled exactly once with {error, closed}, timers cancelled.
+        ?assertEqual([{error, closed}], drain_tag_replies(Tag1)),
+        ?assertEqual([{error, closed}], drain_tag_replies(Tag3)),
+        ?assertEqual(false, erlang:read_timer(T1)),
+        ?assertEqual(false, erlang:read_timer(T3))
+    after
+        h2_fault_transport:stop(FaultSock)
+    end,
+    %% (b) Write #1 (SETTINGS ACK) itself fails before reaching flush_send_buffers.
+    FaultSock2 = h2_fault_transport:start([{error, closed}]),
+    try
+        TagA = make_ref(),
+        TA = erlang:start_timer(5000, self(), send_timeout),
+        SA0 = fault_test_state(FaultSock2, 65535),
+        StA = #stream{id = 1, state = half_closed_remote, window_size = 0,
+                      recv_window_size = 65535, send_buffer = <<"x">>,
+                      pending_end_stream = true, response_seen_final = true,
+                      send_waiters = [{{self(), TagA}, TA}]},
+        SA1 = enqueue_send(1, StA, put_stream(1, StA, SA0)),
+        ?assertMatch({stop, {shutdown, {send_failed, closed}}, _},
+                     handle_frame(connected, h2_frame:settings([{4, 65535 * 2}]), SA1)),
+        ?assertEqual(1, length(h2_fault_transport:writes(FaultSock2))),
+        ?assertEqual([{error, closed}], drain_tag_replies(TagA)),
+        ?assertEqual(false, erlang:read_timer(TA))
+    after
+        h2_fault_transport:stop(FaultSock2)
+    end.
+
+%% Successful buffered DATA write followed by failed deferred trailer HEADERS
+%% write on BOTH the connection-level WINDOW_UPDATE batch path and the
+%% stream-level WINDOW_UPDATE single-stream path:
+%%   - The drained stream's blocking waiter (whose DATA DID write) gets `ok'
+%%     EXACTLY ONCE (never double-replied when the trailer write fails).
+%%   - Any still-parked waiter on another stream gets `{error, closed}' ONCE.
+%%   - The connection stops cleanly with `{shutdown, {send_failed, closed}}'.
+data_write_ok_then_deferred_trailer_write_fails_test() ->
+    lists:foreach(fun(WuStreamId) ->
+        FaultSock = h2_fault_transport:start([ok, {error, closed}]),
+        try
+            Tag1 = make_ref(),
+            Tag3 = make_ref(),
+            T1 = erlang:start_timer(5000, self(), send_timeout),
+            T3 = erlang:start_timer(5000, self(), send_timeout),
+            {ConnWin, S1Win} = case WuStreamId of
+                0 -> {0, 65535};
+                1 -> {65535, 0}
+            end,
+            S0 = fault_test_state(FaultSock, ConnWin),
+            St1 = #stream{id = 1, state = half_closed_remote, window_size = S1Win,
+                          recv_window_size = 65535, send_buffer = <<"body">>,
+                          pending_end_stream = false, response_seen_final = true,
+                          pending_trailers = [{<<"grpc-status">>, <<"0">>}],
+                          send_waiters = [{{self(), Tag1}, T1}]},
+            St3 = #stream{id = 3, state = open, window_size = 0,
+                          recv_window_size = 65535, send_buffer = <<"parked">>,
+                          pending_end_stream = false, response_seen_final = true,
+                          send_waiters = [{{self(), Tag3}, T3}]},
+            S1 = enqueue_send(1, St1, put_stream(1, St1, S0)),
+            S2 = enqueue_send(3, St3, put_stream(3, St3, S1)),
+            ?assertMatch({stop, {shutdown, {send_failed, closed}}, _},
+                         handle_frame(connected, h2_frame:window_update(WuStreamId, 65535), S2)),
+            Writes = h2_fault_transport:writes(FaultSock),
+            ?assertEqual(2, length(Writes)),
+            [W1, W2] = Writes,
+            %% Write #1: stream 1 DATA frame without END_STREAM.
+            ?assertEqual(<<4:24, ?DATA:8, 0:8, 0:1, 1:31, "body">>, W1),
+            %% Write #2: stream 1 trailer HEADERS frame with END_STREAM | END_HEADERS.
+            <<_Len:24, ?HEADERS:8, Flags:8, 0:1, 1:31, _/binary>> = W2,
+            ?assertEqual(?FLAG_END_STREAM bor ?FLAG_END_HEADERS, Flags),
+            %% Waiter 1 (DATA written ok) received `ok' once and NO duplicate error.
+            ?assertEqual([ok], drain_tag_replies(Tag1)),
+            %% Waiter 3 (unsent) received `{error, closed}' once.
+            ?assertEqual([{error, closed}], drain_tag_replies(Tag3)),
+            ?assertEqual(false, erlang:read_timer(T1)),
+            ?assertEqual(false, erlang:read_timer(T3))
+        after
+            h2_fault_transport:stop(FaultSock)
+        end
+    end, [0, 1]).
+
+%% Failed response batch followed by a fallback-requiring respond/5 call:
+%% the pending batch caller AND the fallback caller both get `{error, closed}'
+%% exactly once (never `need_fallback'), with only one transport write attempt.
+failed_response_batch_followed_by_fallback_test() ->
+    FaultSock = h2_fault_transport:start([{error, closed}]),
+    try
+        S0 = fault_test_state(FaultSock, 65535 * 4),
+        St1 = #stream{id = 1, state = half_closed_remote, window_size = 65535,
+                      recv_window_size = 65535, request_method = <<"GET">>},
+        St3 = #stream{id = 3, state = half_closed_remote, window_size = 65535,
+                      recv_window_size = 65535, request_method = <<"GET">>},
+        S1 = put_stream(3, St3, put_stream(1, St1, S0)),
+        From1 = {self(), make_ref()},
+        From3 = {self(), make_ref()},
+        %% Stage S1 into out_batch (does not write yet).
+        {keep_state, S2} = handle_respond(From1, 1, 200, [], <<"ok1">>, S1),
+        ?assertEqual(1, S2#state.out_batch_count),
+        ?assertEqual([], h2_fault_transport:writes(FaultSock)),
+        %% Follow with an oversized body on S3 (triggers need_fallback + flush).
+        BigBody = binary:copy(<<$x>>, ?MAX_SEND_BUFFER_BYTES + 1),
+        {stop_and_reply, {shutdown, {send_failed, closed}}, Replies, _S3} =
+            handle_respond(From3, 3, 200, [], BigBody, S2),
+        ?assertEqual([{reply, From1, {error, closed}},
+                      {reply, From3, {error, closed}}], Replies),
+        ?assertEqual(1, length(h2_fault_transport:writes(FaultSock)))
+    after
+        h2_fault_transport:stop(FaultSock),
+        receive flush_out_batch -> ok after 0 -> ok end
+    end.
 -endif.

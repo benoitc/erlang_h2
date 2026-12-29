@@ -147,6 +147,8 @@ multi_stream_batch_write_fails() ->
         R3 = receive {res, Ref, s3, V3} -> V3 after 5000 -> error(s3_hung) end,
         ?assertMatch({error, _}, R1),
         ?assertMatch({error, _}, R3),
+        %% Verify neither waiter received a second reply.
+        ?assertEqual(none, receive {res, Ref, _, Dup} -> {dup, Dup} after 50 -> none end),
         receive
             {'DOWN', ServerMon, process, ServerConn, DownReason} ->
                 ?assertMatch({shutdown, {send_failed, _}}, DownReason)
@@ -233,9 +235,11 @@ partial_respond_write_fails() ->
         end
     end).
 
-%% Peer SETTINGS increasing initial_window_size triggers flush_send_buffers.
-%% A socket write failure during that flush must fail parked waiters and stop
-%% the connection.
+%% Peer SETTINGS increasing initial_window_size on a closed socket: covers the
+%% SETTINGS ACK write failure path (verifying parked waiters receive an error
+%% exactly once and the connection stops cleanly). The deterministic case where
+%% SETTINGS ACK succeeds and the subsequent buffered DATA flush fails is
+%% covered by h2_connection:settings_ack_ok_then_buffered_data_write_fails_test/0.
 settings_window_growth_write_fails() ->
     Test = self(),
     Ref = make_ref(),
