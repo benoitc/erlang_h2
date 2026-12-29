@@ -3043,7 +3043,9 @@ data_frames(StreamId, Bin, MaxFrameSize, End) ->
 %% duration of a multi-megabyte body.
 handle_send_data(From, StreamId, Data, EndStream, #state{streams = Streams} = State) ->
     case maps:find(StreamId, Streams) of
-        {ok, #stream{state = StreamState, send_buffer = Buffer} = Stream}
+        {ok, #stream{state = StreamState, send_buffer = Buffer,
+                     pending_end_stream = false,
+                     pending_trailers = undefined} = Stream}
           when StreamState == open; StreamState == half_closed_remote ->
             case byte_size(Buffer) + byte_size(Data) > ?MAX_SEND_BUFFER_BYTES of
                 true ->
@@ -3075,7 +3077,9 @@ handle_send_data(From, StreamId, Data, EndStream, #state{streams = Streams} = St
 handle_send_data_blocking(From, StreamId, Data, EndStream, Timeout,
                           #state{streams = Streams} = State) ->
     case maps:find(StreamId, Streams) of
-        {ok, #stream{state = StreamState, send_buffer = Buffer} = Stream}
+        {ok, #stream{state = StreamState, send_buffer = Buffer,
+                     pending_end_stream = false,
+                     pending_trailers = undefined} = Stream}
           when StreamState == open; StreamState == half_closed_remote ->
             NewBuffer = <<Buffer/binary, Data/binary>>,
             Stream1 = Stream#stream{send_buffer = NewBuffer,
@@ -3214,7 +3218,9 @@ handle_send_trailers(From, StreamId, Trailers, #state{streams = Streams} = State
         {ok, #stream{tunnel = true}} ->
             %% RFC 7540 §8.3: trailers are forbidden on a CONNECT tunnel.
             {keep_state, State, [{reply, From, {error, tunnel_no_trailers}}]};
-        {ok, #stream{state = StreamState, send_buffer = Buffer} = Stream}
+        {ok, #stream{state = StreamState, send_buffer = Buffer,
+                     pending_end_stream = false,
+                     pending_trailers = undefined} = Stream}
           when StreamState == open; StreamState == half_closed_remote ->
             case check_outbound(trailers, Trailers, State) of
                 {error, _} = Err ->

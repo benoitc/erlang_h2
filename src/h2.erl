@@ -952,9 +952,14 @@ run_handler(HandlerKind, Handler, Conn, StreamId, Method, Path, Headers, ConnInf
         Class:Reason:Stack ->
             logger:error("h2 handler crash: ~ts:~tp~n~tp",
                          [Class, Reason, Stack]),
-            ignore_errors(fun() -> h2:send_response(Conn, StreamId, 500, []) end),
-            ignore_errors(fun() -> h2:send_data(Conn, StreamId,
-                                                <<"Internal Server Error">>, true) end)
+            ignore_errors(fun() ->
+                case h2:send_response(Conn, StreamId, 500, []) of
+                    ok ->
+                        h2:send_data(Conn, StreamId, <<"Internal Server Error">>, true);
+                    _ ->
+                        ok
+                end
+            end)
     end.
 
 clean_exit(normal) -> normal;
