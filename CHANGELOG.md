@@ -2,6 +2,17 @@
 
 All notable changes to `h2` are documented here. This project follows [Semantic Versioning](https://semver.org/).
 
+## [0.21.2] - 2026-12-29
+
+### Fixed
+
+- Connections closing after sending a GOAWAY for a connection error (such as
+  rate-limiting an abusive flood with ENHANCE_YOUR_CALM) no longer stay parked
+  for five seconds when the peer has already closed its socket before the
+  connection re-arms reads. On TLS in particular, peers closing immediately
+  after receiving GOAWAY left both the connection and server owner processes
+  alive until the five-second close timer expired; they now stop immediately.
+
 ## [0.21.1] - 2026-12-29
 
 ### Fixed
