@@ -326,40 +326,62 @@ gather_responds_preserves_errors_in_batch() ->
     ok = h2:stop_server(Server).
 
 %% When a connection-level WINDOW_UPDATE opens room for two queued streams
-%% (Stream 1 finishing its remaining 36,865 B and Stream 2 sending its first
-%% 28,670 B), flush_send_buffers must coalesce both streams' DATA frames into
-%% a single sock_send write.
+%% (S1 and S2 both queued behind S0's full 65,535 B window, each with a fresh
+%% 65,535 B stream window and a 20 KiB body), flush_send_buffers must coalesce
+%% both streams' DATA frames into a single sock_send write deterministically.
 flush_send_buffers_coalesces_across_streams() ->
     {ok, _} = application:ensure_all_started(h2),
     TestPid = self(),
     Ref = make_ref(),
-    Body = crypto:strong_rand_bytes(?BIG),
-    Handler = fun(Conn, Sid, _M, _P, _H) ->
-        case Sid of 1 -> TestPid ! {sconn, Ref, Conn}; _ -> ok end,
-        ok = h2:respond(Conn, Sid, 200, [], Body)
+    FullWin = binary:copy(<<$0>>, 65535),
+    Chunk = crypto:strong_rand_bytes(20 * 1024),
+    Handler = fun(Conn, Sid, _M, Path, _H) ->
+        case Path of
+            <<"/0">> ->
+                ok = h2:respond(Conn, Sid, 200, [], FullWin),
+                TestPid ! {s0_sent, Ref, Conn};
+            _ ->
+                ok = h2:respond(Conn, Sid, 200, [], Chunk),
+                TestPid ! {queued, Ref, Sid}
+        end
     end,
     {Server, Port} = start_server(tcp, Handler),
-    {ok, Client} = connect(tcp, Port),
-    ok = h2:wait_connected(Client),
-    Host = [{<<"host">>, authority(Port)}],
-    {ok, S1} = h2:request(Client, <<"GET">>, <<"/1">>, Host),
-    {ok, S2} = h2:request(Client, <<"GET">>, <<"/2">>, Host),
-    ServerConn = receive {sconn, Ref, C} -> C after 5000 -> error(no_sconn) end,
-    1 = erlang:trace(ServerConn, true, [call]),
-    erlang:trace_pattern({h2_connection, sock_send, 2}, true, [local]),
-    {Bodies, Writes} = collect_many_with_writes(Client, ServerConn,
-                                                #{S1 => <<>>, S2 => <<>>}, #{}, []),
-    erlang:trace(ServerConn, false, [call]),
-    erlang:trace_pattern({h2_connection, sock_send, 2}, false, [local]),
-    ?assertEqual(Body, maps:get(S1, Bodies)),
-    ?assertEqual(Body, maps:get(S2, Bodies)),
-    %% At least one write carries DATA frames for both S1 and S2 together.
-    MultiStreamWrites = [W || W <- Writes,
-                              length(lists:usort(data_stream_ids(W))) >= 2],
-    ?assert(length(MultiStreamWrites) >= 1),
-    ?assertEqual(ok, h2_connection:verify_stream_counts(ServerConn)),
-    _ = h2:close(Client),
-    ok = h2:stop_server(Server).
+    {ok, Sock} = gen_tcp:connect("127.0.0.1", Port,
+                                 [binary, {active, false}, {packet, raw}], 5000),
+    try
+        ok = gen_tcp:send(Sock, [<<"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n">>,
+                                 h2_frame:encode(h2_frame:settings([])),
+                                 h2_frame:encode(h2_frame:settings_ack())]),
+        Enc0 = h2_hpack:new_context(),
+        SendGet = fun(Sid, Path, Enc) ->
+            {Blk, Enc1} = h2_hpack:encode(
+                [{<<":method">>, <<"GET">>}, {<<":scheme">>, <<"http">>},
+                 {<<":authority">>, authority(Port)}, {<<":path">>, Path}], Enc),
+            ok = gen_tcp:send(Sock, h2_frame:encode(h2_frame:headers(Sid, Blk, true))),
+            Enc1
+        end,
+        Enc1 = SendGet(1, <<"/0">>, Enc0),
+        ServerConn = receive {s0_sent, Ref, C} -> C after 5000 -> error(no_s0) end,
+        Enc2 = SendGet(3, <<"/1">>, Enc1),
+        _Enc3 = SendGet(5, <<"/2">>, Enc2),
+        [receive {queued, Ref, S} -> ok after 5000 -> error({not_queued, S}) end
+         || S <- [3, 5]],
+        %% Both stream 3 and stream 5 have 20 KiB buffered behind conn_window=0.
+        %% Reopen conn window by 65,535 B and verify both drain in one sock_send.
+        1 = erlang:trace(ServerConn, true, [call]),
+        erlang:trace_pattern({h2_connection, sock_send, 2}, true, [local]),
+        ok = gen_tcp:send(Sock, h2_frame:encode(h2_frame:window_update(0, 65535))),
+        Writes = drain_traces(ServerConn, []),
+        erlang:trace(ServerConn, false, [call]),
+        erlang:trace_pattern({h2_connection, sock_send, 2}, false, [local]),
+        MultiStreamWrites = [W || W <- Writes,
+                                  lists:usort(data_stream_ids(W)) =:= [3, 5]],
+        ?assertEqual(1, length(MultiStreamWrites)),
+        ?assertEqual(ok, h2_connection:verify_stream_counts(ServerConn))
+    after
+        _ = gen_tcp:close(Sock),
+        ok = h2:stop_server(Server)
+    end.
 
 wait_mailbox_len(Pid, Min, Timeout) ->
     Deadline = erlang:monotonic_time(millisecond) + Timeout,

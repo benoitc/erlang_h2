@@ -741,6 +741,9 @@ terminate(Reason, _StateName, #state{socket = Socket, transport = Transport, goa
     end,
     %% Notify owner exactly once that the connection is gone.
     PeeledReason = peel_reason(Reason),
+    %% Fail any blocking send_data/5 callers still parked on open streams so
+    %% none hang or exit with raw shutdown tuples when the connection terminates.
+    _ = fail_all_send_waiters(PeeledReason, State),
     notify_owner({h2, self(), {closed, PeeledReason}}, State),
     %% Also tell each per-stream handler so a bidi call process can clean up.
     notify_all_handlers({closed, PeeledReason}, State),
@@ -1240,7 +1243,8 @@ handle_frame(_StateName, {ping, Data}, State) ->
             case send_frame(Frame, State1) of
                 ok -> {ok, connected, State1};
                 {error, Reason} ->
-                    {stop, {shutdown, {send_failed, Reason}}, State1}
+                    {stop, {shutdown, {send_failed, Reason}},
+                     fail_all_send_waiters(Reason, State1)}
             end;
         flood ->
             {error, enhance_your_calm, State}
@@ -1276,8 +1280,12 @@ handle_frame(_StateName, {window_update, 0, Increment}, #state{conn_window_size 
         true ->
             %% Try to send buffered data
             State1 = State#state{conn_window_size = NewWindow},
-            State2 = flush_send_buffers(State1),
-            {ok, connected, State2}
+            case flush_send_buffers(State1) of
+                {ok, State2} ->
+                    {ok, connected, State2};
+                {error, Reason, State2} ->
+                    {stop, {shutdown, {send_failed, Reason}}, State2}
+            end
     end;
 
 handle_frame(_StateName, {window_update, StreamId, Increment}, #state{streams = Streams} = State) ->
@@ -1291,8 +1299,13 @@ handle_frame(_StateName, {window_update, StreamId, Increment}, #state{streams = 
                 true ->
                     Stream1 = Stream#stream{window_size = NewWindow},
                     State1 = State#state{streams = maps:put(StreamId, Stream1, Streams)},
-                    State2 = flush_stream_buffer(StreamId, State1),
-                    {ok, connected, State2}
+                    case flush_stream(StreamId, State1) of
+                        {ok, State2} ->
+                            {ok, connected, State2};
+                        {error, Reason, State2} ->
+                            {stop, {shutdown, {send_failed, Reason}},
+                             fail_all_send_waiters(Reason, State2)}
+                    end
             end;
         error ->
             %% RFC 9113 §5.1: a frame other than HEADERS/PRIORITY on an idle
@@ -1393,18 +1406,24 @@ handle_settings(Settings, #state{mode = Mode, peer_settings = OldSettings} = Sta
                                     %% can unblock data already buffered on
                                     %% open streams, and no WINDOW_UPDATE will
                                     %% come to drain it.
-                                    State2 = case window_grew(OldSettings, MergedSettings) of
-                                        true -> flush_send_buffers(State1);
-                                        false -> State1
+                                    FlushRes = case window_grew(OldSettings, MergedSettings) of
+                                        true  -> flush_send_buffers(State1);
+                                        false -> {ok, State1}
                                     end,
-                                    notify_peer_settings(MergedSettings, State2),
-                                    %% RFC 9113 §6.5.2: a raised
-                                    %% SETTINGS_MAX_CONCURRENT_STREAMS can
-                                    %% free a slot for a refused request.
-                                    State3 = maybe_stream_available(State2),
-                                    {ok, NewStateName, State3};
+                                    case FlushRes of
+                                        {ok, State2} ->
+                                            notify_peer_settings(MergedSettings, State2),
+                                            %% RFC 9113 §6.5.2: a raised
+                                            %% SETTINGS_MAX_CONCURRENT_STREAMS can
+                                            %% free a slot for a refused request.
+                                            State3 = maybe_stream_available(State2),
+                                            {ok, NewStateName, State3};
+                                        {error, Reason, State2} ->
+                                            {stop, {shutdown, {send_failed, Reason}}, State2}
+                                    end;
                                 {error, Reason} ->
-                                    {stop, {shutdown, {send_failed, Reason}}, State1}
+                                    {stop, {shutdown, {send_failed, Reason}},
+                                     fail_all_send_waiters(Reason, State1)}
                             end;
                         {error, ErrCode} ->
                             {error, ErrCode, State}
@@ -2422,11 +2441,12 @@ validate_outbound(request, Headers)  -> h2_headers:validate_outbound_request(Hea
 validate_outbound(response, Headers) -> h2_headers:validate_outbound_response(Headers);
 validate_outbound(trailers, Headers) -> h2_headers:validate_trailers(Headers, true).
 
-%% A socket write failed: the connection is over. Answer the caller with the
-%% reason and stop.
+%% A socket write failed: the connection is over. Answer the caller (and any
+%% parked blocking send_data/5 callers) with the reason and stop.
 send_failed(From, Reason, State) ->
+    State1 = fail_all_send_waiters(Reason, State),
     {stop_and_reply, {shutdown, {send_failed, Reason}},
-     [{reply, From, {error, Reason}}], State}.
+     [{reply, From, {error, Reason}}], State1}.
 
 %% Stream state once our END_STREAM has gone out (RFC 9113 §5.1).
 after_local_end(open)               -> half_closed_local;
@@ -2563,7 +2583,7 @@ handle_respond(From, StreamId, Status, Headers, Body, #state{mode = server} = St
                         Other          -> Other
                     end || R <- lists:reverse(Replies)],
                     {stop_and_reply, {shutdown, {send_failed, Reason}},
-                     ErrReplies, StateN}
+                     ErrReplies, fail_all_send_waiters(Reason, StateN)}
             end;
         {reply_only, Reply} ->
             {keep_state, State, [{reply, From, Reply}]}
@@ -2894,6 +2914,22 @@ settle_send_waiters(#stream{send_buffer = Buffer, pending_end_stream = PendingEn
         ok = cancel_timer(TimerRef),
         gen_statem:reply(From, Reply)
     end, Waiters).
+
+%% Fail every parked blocking send_data/5 waiter on any stream with
+%% `{error, Reason}', cancelling its timer and clearing send_waiters so no
+%% waiter is ever replied twice or left indefinitely blocked on transport error.
+fail_all_send_waiters(Reason, #state{streams = Streams} = State) ->
+    Streams1 = maps:map(fun
+        (_Id, #stream{send_waiters = []} = S) ->
+            S;
+        (_Id, #stream{send_waiters = Waiters} = S) ->
+            lists:foreach(fun({From, TimerRef}) ->
+                ok = cancel_timer(TimerRef),
+                gen_statem:reply(From, {error, Reason})
+            end, Waiters),
+            S#stream{send_waiters = []}
+    end, Streams),
+    State#state{streams = Streams1}.
 
 %% Fire {error, timeout} to the parked caller whose timer expired and drop it.
 release_send_waiter_timeout(TimerRef, #state{streams = Streams} = State) ->
@@ -3314,7 +3350,8 @@ handle_common(cast, {flush_stream, StreamId}, _StateName, State) ->
     case flush_stream(StreamId, State) of
         {ok, State1} -> {keep_state, State1};
         {error, Reason, State1} ->
-            {stop, {shutdown, {send_failed, Reason}}, State1}
+            {stop, {shutdown, {send_failed, Reason}},
+             fail_all_send_waiters(Reason, State1)}
     end;
 %% A blocking send_data/5 waiter's deadline elapsed before its buffer drained.
 handle_common(info, {timeout, TimerRef, send_timeout}, _StateName, State) ->
@@ -3509,169 +3546,202 @@ enqueue_send(StreamId, Stream,
 %% immediately once conn_window_size hits 0 or every queued stream has been
 %% visited once (streams blocked on their own stream window stay queued for
 %% their stream-level WINDOW_UPDATE). Ready frames across multiple streams are
-%% coalesced into a single sock_send (bounded by ?MAX_COALESCED_BODY_BYTES) so
-%% a connection-level WINDOW_UPDATE pays one Transport:send / tls_sender call.
+%% staged purely first and committed (stream state, waiter release, closure,
+%% self-casts, deferred trailers) only after sock_send succeeds.
+%% Returns `{ok, NewState}' or `{error, Reason, NewState}' (with all parked
+%% blocking send_data/5 waiters failed on transport error).
 flush_send_buffers(#state{conn_window_size = W} = State) when W =< 0 ->
-    State;
+    {ok, State};
 flush_send_buffers(#state{send_queue_len = 0} = State) ->
-    State;
-flush_send_buffers(#state{send_queue_len = Len} = State) ->
-    flush_send_queue(Len, 0, [], [], State).
+    {ok, State};
+flush_send_buffers(#state{send_queue_len = Len, conn_window_size = ConnWindow,
+                          send_queue = Q} = State) ->
+    flush_send_queue(Len, 0, [], [], ConnWindow, Q, Len, State).
 
-flush_send_queue(0, _Bytes, IoAcc, PostIds, State) ->
-    commit_flush_batch(IoAcc, PostIds, State);
-flush_send_queue(_N, _Bytes, IoAcc, PostIds, #state{conn_window_size = W} = State)
-  when W =< 0 ->
-    commit_flush_batch(IoAcc, PostIds, State);
-flush_send_queue(N, Bytes, IoAcc, PostIds, State)
+flush_send_queue(0, _Bytes, IoAcc, Commits, ConnWindow, Q, QLen, OrigState) ->
+    commit_flush_batch(IoAcc, Commits, ConnWindow, Q, QLen, OrigState);
+flush_send_queue(_N, _Bytes, IoAcc, Commits, ConnWindow, Q, QLen, OrigState)
+  when ConnWindow =< 0 ->
+    commit_flush_batch(IoAcc, Commits, ConnWindow, Q, QLen, OrigState);
+flush_send_queue(N, Bytes, IoAcc, Commits, ConnWindow, Q, QLen, OrigState)
   when Bytes >= ?MAX_COALESCED_BODY_BYTES ->
-    State1 = commit_flush_batch(IoAcc, PostIds, State),
-    flush_send_queue(N, 0, [], [], State1);
-flush_send_queue(N, Bytes, IoAcc, PostIds,
-                 #state{send_queue = Q, send_queue_len = Len,
-                        streams = Streams, conn_window_size = ConnWindow,
-                        peer_max_frame_size = MaxFrameSize} = State) ->
+    case commit_flush_batch(IoAcc, Commits, ConnWindow, Q, QLen, OrigState) of
+        {ok, #state{conn_window_size = W1, send_queue = Q1, send_queue_len = L1} = State1} ->
+            flush_send_queue(N, 0, [], [], W1, Q1, L1, State1);
+        {error, _Reason, _State1} = Err ->
+            Err
+    end;
+flush_send_queue(N, Bytes, IoAcc, Commits, ConnWindow, Q, QLen,
+                 #state{streams = Streams,
+                        peer_max_frame_size = MaxFrameSize} = OrigState) ->
     case queue:out(Q) of
         {empty, _} ->
-            commit_flush_batch(IoAcc, PostIds, State#state{send_queue_len = 0});
+            commit_flush_batch(IoAcc, Commits, ConnWindow, Q, 0, OrigState);
         {{value, StreamId}, Q1} ->
-            State0 = State#state{send_queue = Q1, send_queue_len = max(0, Len - 1)},
+            QLen1 = max(0, QLen - 1),
             case maps:find(StreamId, Streams) of
                 {ok, #stream{send_buffer = <<>>, pending_end_stream = true,
-                             state = SState, send_waiters = Waiters,
-                             pending_trailers = Trailers} = Stream}
+                             state = SState} = _Stream}
                   when SState =:= open; SState =:= half_closed_remote ->
-                    NewStreamState = after_local_end(SState),
-                    Stream1 = Stream#stream{
-                        pending_end_stream = false,
-                        in_send_queue = false,
-                        state = NewStreamState
-                    },
-                    State1 = put_stream(StreamId, Stream1, State0),
-                    State2 = case NewStreamState =:= closed
-                                 andalso SState =:= half_closed_remote of
-                        true  -> close_stream(StreamId, end_stream, State1);
-                        false -> State1
-                    end,
                     Io = h2_frame:encode_iodata(h2_frame:data(StreamId, <<>>, true)),
-                    PostIds1 = maybe_add_post(StreamId,
-                                              Waiters =/= [] orelse Trailers =/= undefined,
-                                              PostIds),
-                    flush_send_queue(N - 1, Bytes + 9, [Io | IoAcc], PostIds1, State2);
-                {ok, #stream{send_buffer = <<>>, send_waiters = Waiters,
-                             pending_trailers = Trailers,
-                             state = SState} = Stream}
+                    Commit = {empty_end, StreamId},
+                    flush_send_queue(N - 1, Bytes + 9, [Io | IoAcc],
+                                     [Commit | Commits], ConnWindow, Q1, QLen1, OrigState);
+                {ok, #stream{send_buffer = <<>>, state = SState}}
                   when SState =:= open; SState =:= half_closed_remote ->
-                    State1 = State0#state{
-                        streams = maps:put(StreamId, Stream#stream{in_send_queue = false}, Streams)
-                    },
-                    PostIds1 = maybe_add_post(StreamId,
-                                              Waiters =/= [] orelse Trailers =/= undefined,
-                                              PostIds),
-                    flush_send_queue(N - 1, Bytes, IoAcc, PostIds1, State1);
+                    Commit = {drained_empty, StreamId},
+                    flush_send_queue(N - 1, Bytes, IoAcc,
+                                     [Commit | Commits], ConnWindow, Q1, QLen1, OrigState);
                 {ok, #stream{send_buffer = Buffer, window_size = StreamWindow,
-                             pending_end_stream = PendingEnd, state = StreamState,
-                             send_waiters = Waiters,
-                             pending_trailers = Trailers} = Stream}
+                             pending_end_stream = PendingEnd,
+                             state = StreamState}}
                   when StreamState =:= open; StreamState =:= half_closed_remote ->
-                    Stream0 = Stream#stream{in_send_queue = false},
                     Available = min(ConnWindow, StreamWindow),
                     Room = ?MAX_COALESCED_BODY_BYTES - Bytes,
                     ToSend = min(min(Available, Room), byte_size(Buffer)),
                     case ToSend =< 0 of
                         true ->
-                            %% Blocked on stream window: re-enqueue for its WINDOW_UPDATE.
-                            State1 = enqueue_send(StreamId, Stream0, State0),
-                            flush_send_queue(N - 1, Bytes, IoAcc, PostIds, State1);
+                            %% Blocked on stream window: keep queued for its WINDOW_UPDATE.
+                            flush_send_queue(N - 1, Bytes, IoAcc, Commits,
+                                             ConnWindow, queue:in(StreamId, Q1),
+                                             QLen1 + 1, OrigState);
                         false ->
                             <<SendData:ToSend/binary, Remaining/binary>> = Buffer,
                             IsEnd = PendingEnd andalso Remaining == <<>>,
                             Io = data_frames(StreamId, SendData, MaxFrameSize, IsEnd),
+                            NewConnWindow = ConnWindow - ToSend,
+                            NewStreamWindow = StreamWindow - ToSend,
+                            StillPending = Remaining =/= <<>>,
                             NewStreamState = case IsEnd of
                                 true  -> after_local_end(StreamState);
                                 false -> StreamState
                             end,
-                            NewConnWindow = ConnWindow - ToSend,
-                            NewStreamWindow = StreamWindow - ToSend,
-                            StillPending = Remaining =/= <<>>,
-                            Stream1 = Stream0#stream{
-                                send_buffer = Remaining,
-                                window_size = NewStreamWindow,
-                                pending_end_stream = PendingEnd andalso StillPending,
-                                state = NewStreamState
-                            },
-                            State1 = case StillPending andalso NewStreamState =/= closed of
-                                true ->
-                                    enqueue_send(StreamId, Stream1, State0);
-                                false when NewStreamState =/= StreamState ->
-                                    put_stream(StreamId, Stream1, State0);
-                                false ->
-                                    State0#state{streams = maps:put(StreamId, Stream1, Streams)}
+                            NeedsCast = StillPending
+                                        andalso NewConnWindow > 0
+                                        andalso NewStreamWindow > 0
+                                        andalso NewStreamState =/= closed,
+                            {Q2, QLen2, KeepQueued} = case StillPending
+                                                           andalso NewStreamState =/= closed of
+                                true  -> {queue:in(StreamId, Q1), QLen1 + 1, true};
+                                false -> {Q1, QLen1, false}
                             end,
-                            State2 = State1#state{conn_window_size = NewConnWindow},
-                            State3 = case NewStreamState =:= closed
-                                         andalso StreamState =:= half_closed_remote of
-                                true  -> close_stream(StreamId, end_stream, State2);
-                                false -> State2
-                            end,
-                            case StillPending
-                                 andalso NewConnWindow > 0
-                                 andalso NewStreamWindow > 0
-                                 andalso NewStreamState =/= closed of
-                                true ->
-                                    gen_statem:cast(self(), {flush_stream, StreamId});
-                                false ->
-                                    ok
-                            end,
-                            NeedsPost = (not StillPending)
-                                        andalso (Waiters =/= []
-                                                 orelse Trailers =/= undefined),
-                            PostIds1 = maybe_add_post(StreamId, NeedsPost, PostIds),
+                            Commit = {chunk, StreamId, ToSend, Remaining, IsEnd,
+                                      KeepQueued, NeedsCast},
                             flush_send_queue(N - 1, Bytes + ToSend, [Io | IoAcc],
-                                             PostIds1, State3)
+                                             [Commit | Commits], NewConnWindow,
+                                             Q2, QLen2, OrigState)
                     end;
                 _ ->
-                    flush_send_queue(N - 1, Bytes, IoAcc, PostIds, State0)
+                    flush_send_queue(N - 1, Bytes, IoAcc, Commits,
+                                     ConnWindow, Q1, QLen1, OrigState)
             end
     end.
 
-maybe_add_post(StreamId, true, PostIds) -> [StreamId | PostIds];
-maybe_add_post(_StreamId, false, PostIds) -> PostIds.
+commit_flush_batch([], Commits, ConnWindow, Q, QLen, OrigState) ->
+    State0 = OrigState#state{conn_window_size = ConnWindow,
+                             send_queue = Q,
+                             send_queue_len = QLen},
+    apply_flush_commits(lists:reverse(Commits), State0);
+commit_flush_batch(IoAcc, Commits, ConnWindow, Q, QLen, OrigState) ->
+    BatchIo = case IoAcc of
+        [Single] -> Single;
+        _        -> lists:reverse(IoAcc)
+    end,
+    case sock_send(OrigState, BatchIo) of
+        {error, Reason} ->
+            %% Transport write failed: do NOT commit staged stream transitions,
+            %% closures, or waiter `ok' replies. Fail all parked blocking
+            %% callers with `{error, Reason}' and propagate the failure so the
+            %% connection terminates cleanly.
+            {error, Reason, fail_all_send_waiters(Reason, OrigState)};
+        ok ->
+            State0 = OrigState#state{conn_window_size = ConnWindow,
+                                     send_queue = Q,
+                                     send_queue_len = QLen},
+            apply_flush_commits(lists:reverse(Commits), State0)
+    end.
 
-commit_flush_batch([], [], State) ->
-    State;
-commit_flush_batch([], PostIds, State) ->
-    run_post_drains(lists:reverse(PostIds), State);
-commit_flush_batch([Single], PostIds, State) ->
-    case sock_send(State, Single) of
-        ok -> run_post_drains(lists:reverse(PostIds), State);
-        {error, _} -> State
+apply_flush_commits([], State) ->
+    {ok, State};
+apply_flush_commits([Entry | Rest], State) ->
+    case apply_flush_commit(Entry, State) of
+        {ok, State1} ->
+            apply_flush_commits(Rest, State1);
+        {error, Reason, State1} ->
+            {error, Reason, fail_all_send_waiters(Reason, State1)}
+    end.
+
+apply_flush_commit({empty_end, StreamId}, #state{streams = Streams} = State) ->
+    case maps:find(StreamId, Streams) of
+        {ok, #stream{state = SState} = Stream} ->
+            NewStreamState = after_local_end(SState),
+            Stream1 = Stream#stream{
+                pending_end_stream = false,
+                in_send_queue = false,
+                state = NewStreamState
+            },
+            State1 = put_stream(StreamId, Stream1, State),
+            State2 = release_send_waiters_if_drained(StreamId, State1),
+            case NewStreamState =:= closed andalso SState =:= half_closed_remote of
+                true ->
+                    {ok, close_stream(StreamId, end_stream, State2)};
+                false ->
+                    maybe_flush_pending_trailers(StreamId, State2)
+            end;
+        error ->
+            {ok, State}
     end;
-commit_flush_batch(IoAcc, PostIds, State) ->
-    case sock_send(State, lists:reverse(IoAcc)) of
-        ok -> run_post_drains(lists:reverse(PostIds), State);
-        {error, _} -> State
-    end.
-
-run_post_drains([], State) ->
-    State;
-run_post_drains([StreamId | Rest], State) ->
-    State1 = release_send_waiters_if_drained(StreamId, State),
-    case maybe_flush_pending_trailers(StreamId, State1) of
-        {ok, State2} -> run_post_drains(Rest, State2);
-        {error, _, State2} -> State2
-    end.
-
-%% Backwards-compatible wrapper used by callers that don't care about
-%% transport errors at the call site (peer-driven WINDOW_UPDATE handler,
-%% flush_send_buffers). The actual draining is one coalesced batch at a time;
-%% remaining bytes drain via self-casts or the next WINDOW_UPDATE.
-flush_stream_buffer(StreamId, State) ->
-    case flush_stream(StreamId, State) of
-        {ok, State1} -> State1;
-        %% Best-effort: a dead socket surfaces via {tcp_closed,_} /
-        %% {ssl_closed,_} and terminates the connection shortly after.
-        {error, _Reason, State1} -> State1
+apply_flush_commit({drained_empty, StreamId}, #state{streams = Streams} = State) ->
+    case maps:find(StreamId, Streams) of
+        {ok, Stream} ->
+            State1 = State#state{
+                streams = maps:put(StreamId, Stream#stream{in_send_queue = false}, Streams)
+            },
+            State2 = release_send_waiters_if_drained(StreamId, State1),
+            maybe_flush_pending_trailers(StreamId, State2);
+        error ->
+            {ok, State}
+    end;
+apply_flush_commit({chunk, StreamId, ToSend, Remaining, IsEnd, KeepQueued, NeedsCast},
+                   #state{streams = Streams} = State) ->
+    case maps:find(StreamId, Streams) of
+        {ok, #stream{state = StreamState, window_size = StreamWindow,
+                     pending_end_stream = PendingEnd} = Stream} ->
+            StillPending = Remaining =/= <<>>,
+            NewStreamState = case IsEnd of
+                true  -> after_local_end(StreamState);
+                false -> StreamState
+            end,
+            Stream1 = Stream#stream{
+                send_buffer = Remaining,
+                window_size = StreamWindow - ToSend,
+                pending_end_stream = PendingEnd andalso StillPending,
+                in_send_queue = KeepQueued,
+                state = NewStreamState
+            },
+            State1 = case NewStreamState =/= StreamState of
+                true  -> put_stream(StreamId, Stream1, State);
+                false -> State#state{streams = maps:put(StreamId, Stream1, Streams)}
+            end,
+            case NeedsCast of
+                true  -> gen_statem:cast(self(), {flush_stream, StreamId});
+                false -> ok
+            end,
+            case StillPending of
+                true ->
+                    {ok, State1};
+                false ->
+                    State2 = release_send_waiters_if_drained(StreamId, State1),
+                    case NewStreamState =:= closed
+                         andalso StreamState =:= half_closed_remote of
+                        true ->
+                            {ok, close_stream(StreamId, end_stream, State2)};
+                        false ->
+                            maybe_flush_pending_trailers(StreamId, State2)
+                    end
+            end;
+        error ->
+            {ok, State}
     end.
 
 %% Send one flow-control-ready coalesced batch of DATA frames from the stream's
@@ -4043,4 +4113,43 @@ settings_to_list_test_() ->
     [?_assert(lists:member({16#2b67, 1}, L)),
      ?_assert(lists:member({?SETTINGS_ENABLE_PUSH, 0}, L)),
      ?_assertEqual(2, length(L))].
+
+%% When a deferred trailer write fails during batched post-drain commit,
+%% apply_flush_commits/2 must propagate `{error, closed, _}' and fail any
+%% remaining parked send_waiters on other streams rather than swallowing it.
+deferred_trailer_write_failure_propagates_test() ->
+    {ok, LS} = gen_tcp:listen(0, [binary, {active, false}]),
+    {ok, Port} = inet:port(LS),
+    {ok, Client} = gen_tcp:connect("127.0.0.1", Port, [binary, {active, false}]),
+    {ok, Sock} = gen_tcp:accept(LS, 5000),
+    ok = gen_tcp:close(Sock),
+    ok = gen_tcp:close(Client),
+    ok = gen_tcp:close(LS),
+    WaiterTag = make_ref(),
+    OtherFrom = {self(), WaiterTag},
+    S1 = #stream{id = 1, state = open, window_size = 65535, recv_window_size = 65535,
+                 send_buffer = <<>>, pending_end_stream = false,
+                 pending_trailers = [{<<"grpc-status">>, <<"0">>}]},
+    S3 = #stream{id = 3, state = open, window_size = 0, recv_window_size = 65535,
+                 send_buffer = <<"blocked">>, send_waiters = [{OtherFrom, undefined}]},
+    State = #state{
+        mode = server,
+        socket = Sock,
+        transport = gen_tcp,
+        owner = self(),
+        local_settings = h2_settings:default(),
+        peer_settings = h2_settings:default(),
+        encode_context = h2_hpack:new_context(),
+        decode_context = h2_hpack:new_context(),
+        streams = #{1 => S1, 3 => S3},
+        active_stream_count = 2,
+        peer_active_stream_count = 2,
+        conn_window_size = 65535,
+        recv_conn_window_size = 65535
+    },
+    ?assertMatch({error, closed, _},
+                 apply_flush_commits([{drained_empty, 1}], State)),
+    %% The parked waiter on stream 3 must have received `{error, closed}'.
+    ?assertEqual({error, closed},
+                 receive {WaiterTag, R} -> R after 1000 -> error(waiter_not_failed) end).
 -endif.
