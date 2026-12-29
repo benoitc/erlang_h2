@@ -33,10 +33,10 @@
 -export([set_stream_handler/3, set_stream_handler/4, unset_stream_handler/2]).
 -export([consume/3]).
 -export([send_trailers/3]).
--export([cancel_stream/2, cancel_stream/3]).
+-export([cancel_stream/2, cancel_stream/3, handler_crash/2]).
 -export([send_goaway/1, send_goaway/2, close/1]).
 -export([get_settings/1, get_peer_settings/1, peername/1, peercert/1, connection_info/1]).
--export([sock_peercert/1, sock_connection_info/1]).
+-export([sock_peername/1, sock_peercert/1, sock_connection_info/1]).
 -export([controlling_process/2]).
 -export([verify_stream_counts/1]).
 
@@ -103,6 +103,15 @@
 %% drain via the existing {flush_stream,_} self-cast, one write per cap-sized
 %% batch, so multi-MB responses keep yielding to inbound frames.
 -define(MAX_COALESCED_BODY_BYTES, 1024 * 1024).
+%% Outbound response batch caps: with TCP_NODELAY enabled, every Transport:send
+%% costs a syscall — and over TLS a sync gen_statem:call into tls_sender plus an
+%% AEAD record. Staging consecutive compatible `{respond, ...}' calls in strict
+%% FIFO order into `#state.out_batch_*' and flushing on cap, before any
+%% non-respond event, or on a mailbox-tail `flush_out_batch' message coalesces
+%% multiplexed bursts above TLS while adding zero timer delay to single-stream
+%% requests and preserving exact state-machine ordering.
+-define(GATHER_MAX_RESPONSES, 64).
+-define(GATHER_MAX_BYTES, 65536).
 
 %% Stream states per RFC 7540 Section 5.1
 -record(stream, {
@@ -134,8 +143,12 @@
     %%   manual -> window is only replenished by an explicit consume/3 call, so a
     %%             slow consumer applies backpressure instead of growing unbounded.
     flow_control = auto :: auto | manual,
-    %% Bytes received but not yet acknowledged via consume/3 (manual mode only).
+    %% Bytes of delivered application DATA not yet acknowledged via consume/3
+    %% (manual mode only). Discarded DATA padding (RFC 9113 §6.1) is tracked
+    %% separately in `unacked_padding' so padding never permanently consumes
+    %% stream receive credit.
     unacked = 0 :: non_neg_integer(),
+    unacked_padding = 0 :: non_neg_integer(),
     %% Blocking send_data/5 callers parked until the send buffer drains, each with
     %% an optional timeout timer ref. Replied `ok` on drain, `{error, timeout}` on
     %% timer fire. Empty for the default non-blocking send path.
@@ -169,6 +182,10 @@
     %% RFC 8441: Extended CONNECT protocol token (e.g. <<"websocket">>).
     %% Set when the request carries a `:protocol` pseudo-header.
     protocol :: undefined | binary(),
+    %% Monotonic key while this stream is queued in #state.send_queue so
+    %% enqueue/dequeue/close maintain an exact bounded FIFO set without
+    %% scanning the full streams map.
+    send_queue_key = undefined :: undefined | pos_integer(),
     %% RFC 9113 §5.1: how this stream reached `closed`. Determines whether
     %% later frames on it are a connection error (end_stream) or a stream
     %% error (rst). undefined while not closed.
@@ -200,11 +217,16 @@
     peer_settings :: h2_settings:settings(),
     pending_settings = [] :: [h2_settings:settings()],
 
-    %% Cached peer settings values accessed on every frame / new stream.
-    %% Refreshed whenever peer_settings changes (apply_peer_settings/2).
+    %% Cached local & peer settings accessed on every frame / new stream.
+    %% Refreshed whenever local_settings / peer_settings changes.
+    local_max_frame_size = ?DEFAULT_MAX_FRAME_SIZE :: non_neg_integer(),
+    local_initial_window_size = ?DEFAULT_INITIAL_WINDOW_SIZE :: integer(),
+    local_max_concurrent_streams = ?DEFAULT_MAX_CONCURRENT_STREAMS :: non_neg_integer() | unlimited,
+    local_max_header_list_size = ?DEFAULT_MAX_HEADER_LIST_SIZE :: non_neg_integer() | unlimited,
     peer_max_frame_size = ?DEFAULT_MAX_FRAME_SIZE :: non_neg_integer(),
     peer_initial_window_size = ?DEFAULT_INITIAL_WINDOW_SIZE :: integer(),
     peer_max_concurrent_streams = ?DEFAULT_MAX_CONCURRENT_STREAMS :: non_neg_integer() | unlimited,
+    peer_max_header_list_size = ?DEFAULT_MAX_HEADER_LIST_SIZE :: non_neg_integer() | unlimited,
 
     %% HPACK contexts
     encode_context :: h2_hpack:context(),
@@ -230,6 +252,26 @@
     recv_conn_window_size :: integer(),  % Our receive window
     %% Size the receive window is refilled to (connection_window_size option).
     recv_conn_window_target = ?DEFAULT_INITIAL_WINDOW_SIZE :: pos_integer(),
+    %% Bounded FIFO set of live stream IDs with pending outbound DATA (or
+    %% pending END_STREAM) waiting on flow control, ordered by monotonic
+    %% sequence key (#stream.send_queue_key). Supports O(log K) FIFO pop and
+    %% O(log K) arbitrary removal on stream drain/cancel/reset/close so
+    %% gb_trees:size(send_queue) =< active_stream_count at all times.
+    send_queue = gb_trees:empty() :: gb_trees:tree(pos_integer(), non_neg_integer()),
+    send_queue_seq = 0 :: non_neg_integer(),
+
+    %% Pending outbound response batch (strict FIFO, zero selective receive).
+    %% Consecutive compatible `{respond, ...}' calls accumulate until the batch
+    %% hits ?GATHER_MAX_RESPONSES / ?GATHER_MAX_BYTES, any non-respond event
+    %% arrives (flushed before that event via `{next_event, ...}'), or the
+    %% mailbox-tail `flush_out_batch' message arrives. Callers wait until
+    %% sock_send succeeds; stream closures are deferred until after sock_send.
+    out_batch_io = [] :: [iodata()],
+    out_batch_bytes = 0 :: non_neg_integer(),
+    out_batch_count = 0 :: non_neg_integer(),
+    out_batch_replies = [] :: [{reply, gen_statem:from(), ok}],
+    out_batch_close_ids = [] :: [non_neg_integer()],
+    out_flush_scheduled = false :: boolean(),
 
     %% State tracking
     preface_received = false :: boolean(),
@@ -297,8 +339,17 @@
 
     %% Read once in init/1, after the TLS handshake, and answered from here in
     %% every state, `closing' included.
+    peer = {error, closed} :: {ok, {inet:ip_address(), inet:port_number()}} | {error, term()},
     peercert = {error, closed} :: {ok, binary()} | {error, term()},
-    conn_info = {error, closed} :: {ok, map()} | {error, term()}
+    conn_info = {error, closed} :: {ok, map()} | {error, term()},
+
+    %% Server-side connection-level defaults for embedders (opt-in).
+    %% `default_flow_control = manual' starts every accepted stream in manual
+    %% flow-control mode from byte 0 (closing the race before set_stream_handler).
+    %% `default_stream_handler = Pid' routes per-stream events for streams
+    %% without a per-stream handler directly to Pid instead of buffering.
+    default_flow_control = auto :: auto | manual,
+    default_stream_handler :: pid() | undefined
 }).
 
 %% ============================================================================
@@ -331,10 +382,11 @@ start_link(Mode, Socket, Owner, Opts) ->
     end.
 
 %% @doc Check the connection options a caller can get wrong:
-%% `connection_window_size', `max_body_size' and `goaway_timeout'. start/4
-%% and start_link/4 call it, so do the h2 calls that would otherwise open or
-%% take a socket first. Checked before the start rather than in init/1: a
-%% failing init/1 logs a crash report for what is a caller error.
+%% `connection_window_size', `max_body_size', `goaway_timeout',
+%% `flow_control' and `stream_handler'. start/4 and start_link/4 call it, so
+%% do the h2 calls that would otherwise open or take a socket first. Checked
+%% before the start rather than in init/1: a failing init/1 logs a crash
+%% report for what is a caller error.
 -spec check_opts(map()) -> ok | {error, term()}.
 check_opts(Opts) ->
     case maps:get(connection_window_size, Opts, ?DEFAULT_INITIAL_WINDOW_SIZE) of
@@ -344,12 +396,24 @@ check_opts(Opts) ->
             try
                 _ = max_body_size(Opts),
                 _ = goaway_timeout(maps:get(goaway_timeout, Opts, ?GOAWAY_TIMEOUT_MS)),
-                ok
+                check_embedder_opts(Opts)
             catch
                 error:{badarg, _} = Reason -> {error, Reason}
             end;
         V ->
             {error, {invalid_option, {connection_window_size, V}}}
+    end.
+
+check_embedder_opts(Opts) ->
+    case maps:get(flow_control, Opts, auto) of
+        FC when FC =:= auto; FC =:= manual ->
+            case maps:get(stream_handler, Opts, undefined) of
+                undefined -> ok;
+                Pid when is_pid(Pid) -> ok;
+                BadPid -> {error, {invalid_option, {stream_handler, BadPid}}}
+            end;
+        BadFC ->
+            {error, {invalid_option, {flow_control, BadFC}}}
     end.
 
 %% @doc Wait for the connection to reach connected state.
@@ -513,6 +577,11 @@ cancel_stream(Conn, StreamId) ->
 cancel_stream(Conn, StreamId, ErrorCode) ->
     gen_statem:call(Conn, {cancel_stream, StreamId, ErrorCode}).
 
+%% @doc Atomic server-side recovery when a request handler raises an exception.
+-spec handler_crash(pid(), non_neg_integer()) -> ok | {error, term()}.
+handler_crash(Conn, StreamId) ->
+    gen_statem:call(Conn, {handler_crash, StreamId}).
+
 %% @doc Send GOAWAY frame.
 -spec send_goaway(pid()) -> ok | {error, term()}.
 send_goaway(Conn) ->
@@ -548,11 +617,12 @@ get_settings(Conn) ->
 get_peer_settings(Conn) ->
     gen_statem:call(Conn, get_peer_settings).
 
-%% @doc Return the address of the connection's peer.
+%% @doc Return the address of the connection's peer, read when the connection
+%% started. `{error, closed}' when the connection is gone.
 -spec peername(pid()) ->
     {ok, {inet:ip_address(), inet:port_number()}} | {error, term()}.
 peername(Conn) ->
-    gen_statem:call(Conn, peername).
+    call_or_closed(Conn, peername).
 
 %% @doc Return the peer's TLS certificate (DER), read when the connection
 %% started. `{error, no_peercert}' when the peer sent none or the connection
@@ -641,9 +711,14 @@ init({Mode, Socket, Owner, Opts}) ->
         owner_monitor = erlang:monitor(process, Owner),
         local_settings = LocalSettings,
         peer_settings = PeerSettings,
+        local_max_frame_size = h2_settings:get(max_frame_size, LocalSettings),
+        local_initial_window_size = h2_settings:get(initial_window_size, LocalSettings),
+        local_max_concurrent_streams = h2_settings:get(max_concurrent_streams, LocalSettings),
+        local_max_header_list_size = h2_settings:get(max_header_list_size, LocalSettings),
         peer_max_frame_size = h2_settings:get(max_frame_size, PeerSettings),
         peer_initial_window_size = h2_settings:get(initial_window_size, PeerSettings),
         peer_max_concurrent_streams = h2_settings:get(max_concurrent_streams, PeerSettings),
+        peer_max_header_list_size = h2_settings:get(max_header_list_size, PeerSettings),
         encode_context = EncodeCtx,
         decode_context = DecodeCtx,
         next_stream_id = case Mode of client -> 1; server -> 2 end,
@@ -661,8 +736,17 @@ init({Mode, Socket, Owner, Opts}) ->
             maps:get(notify_stream_available, Opts, false) =:= true,
         %% Every caller starts us after the TLS handshake, so the values are
         %% final. The ssl calls work before the socket is handed to us.
+        peer = sock_peername(Socket),
         peercert = sock_peercert(Socket),
-        conn_info = sock_connection_info(Socket)
+        conn_info = sock_connection_info(Socket),
+        default_flow_control = case Mode of
+            server -> maps:get(flow_control, Opts, auto);
+            client -> auto
+        end,
+        default_stream_handler = case Mode of
+            server -> maps:get(stream_handler, Opts, undefined);
+            client -> undefined
+        end
     },
 
     %% Note: Socket is NOT set to active here - it will be activated
@@ -682,6 +766,12 @@ terminate(Reason, _StateName, #state{socket = Socket, transport = Transport, goa
     end,
     %% Notify owner exactly once that the connection is gone.
     PeeledReason = peel_reason(Reason),
+    %% Fail any blocking send_data/5 callers still parked on open streams and
+    %% any callers still waiting on an unflushed outbound response batch.
+    _ = fail_all_send_waiters(PeeledReason, State),
+    lists:foreach(fun({reply, From, _}) ->
+        gen_statem:reply(From, {error, PeeledReason})
+    end, lists:reverse(State#state.out_batch_replies)),
     notify_owner({h2, self(), {closed, PeeledReason}}, State),
     %% Also tell each per-stream handler so a bidi call process can clean up.
     notify_all_handlers({closed, PeeledReason}, State),
@@ -752,6 +842,13 @@ preface(EventType, Event, State) ->
 settings(enter, _OldState, State) ->
     {keep_state, State};
 
+settings({call, From}, {respond, StreamId, Status, Headers, Body}, State) ->
+    handle_respond(From, StreamId, Status, Headers, Body, State);
+settings(info, flush_out_batch, State) ->
+    handle_flush_out_batch(State);
+settings(EventType, Event, #state{out_batch_count = N} = State) when N > 0 ->
+    flush_out_batch_before_event(EventType, Event, State);
+
 settings(info, {tcp, Socket, Data}, #state{socket = Socket} = State) ->
     handle_data(settings, Data, State);
 settings(info, {ssl, Socket, Data}, #state{socket = Socket} = State) ->
@@ -820,6 +917,13 @@ connected(enter, _OldState, #state{settings_timer = Timer, waiters = Waiters,
                                       connected_notified = true}, Replies}
     end;
 
+connected({call, From}, {respond, StreamId, Status, Headers, Body}, State) ->
+    handle_respond(From, StreamId, Status, Headers, Body, State);
+connected(info, flush_out_batch, State) ->
+    handle_flush_out_batch(State);
+connected(EventType, Event, #state{out_batch_count = N} = State) when N > 0 ->
+    flush_out_batch_before_event(EventType, Event, State);
+
 connected(info, {tcp, Socket, Data}, #state{socket = Socket} = State) ->
     handle_data(connected, Data, State);
 connected(info, {ssl, Socket, Data}, #state{socket = Socket} = State) ->
@@ -865,6 +969,13 @@ goaway_sent(enter, _OldState, State) ->
     %% No drain timer (e.g. internally-triggered error GOAWAY) — close soon.
     Timer = erlang:start_timer(?CLOSE_TIMEOUT_MS, self(), close_timeout),
     {keep_state, State#state{close_timer = Timer}};
+
+goaway_sent({call, From}, {respond, StreamId, Status, Headers, Body}, State) ->
+    handle_respond(From, StreamId, Status, Headers, Body, State);
+goaway_sent(info, flush_out_batch, State) ->
+    handle_flush_out_batch(State);
+goaway_sent(EventType, Event, #state{out_batch_count = N} = State) when N > 0 ->
+    flush_out_batch_before_event(EventType, Event, State);
 
 goaway_sent(info, {tcp, Socket, Data}, #state{socket = Socket} = State) ->
     handle_data(goaway_sent, Data, State);
@@ -933,6 +1044,13 @@ goaway_sent(EventType, Event, State) ->
 
 goaway_received(enter, _OldState, State) ->
     {keep_state, State};
+
+goaway_received({call, From}, {respond, StreamId, Status, Headers, Body}, State) ->
+    handle_respond(From, StreamId, Status, Headers, Body, State);
+goaway_received(info, flush_out_batch, State) ->
+    handle_flush_out_batch(State);
+goaway_received(EventType, Event, #state{out_batch_count = N} = State) when N > 0 ->
+    flush_out_batch_before_event(EventType, Event, State);
 
 goaway_received(info, {tcp, Socket, Data}, #state{socket = Socket} = State) ->
     handle_data(goaway_received, Data, State);
@@ -1008,6 +1126,8 @@ closing(info, {tcp, _Socket, _Data}, State) ->
 closing(info, {ssl, _Socket, _Data}, State) ->
     {keep_state, State};
 
+closing({call, From}, peername, #state{peer = Peer}) ->
+    {keep_state_and_data, [{reply, From, Peer}]};
 closing({call, From}, peercert, #state{peercert = Cert}) ->
     {keep_state_and_data, [{reply, From, Cert}]};
 closing({call, From}, connection_info, #state{conn_info = Info}) ->
@@ -1072,8 +1192,7 @@ process_frames(StateName, State) ->
             process_frames_1(StateName, State)
     end.
 
-process_frames_1(StateName, #state{buffer = Buffer, local_settings = Local} = State) ->
-    MaxFrameSize = h2_settings:get(max_frame_size, Local),
+process_frames_1(StateName, #state{buffer = Buffer, local_max_frame_size = MaxFrameSize} = State) ->
     case h2_frame:decode(Buffer, MaxFrameSize) of
         {ok, Frame, Rest} ->
             case handle_frame(StateName, Frame, State#state{buffer = Rest}) of
@@ -1180,7 +1299,8 @@ handle_frame(_StateName, {ping, Data}, State) ->
             case send_frame(Frame, State1) of
                 ok -> {ok, connected, State1};
                 {error, Reason} ->
-                    {stop, {shutdown, {send_failed, Reason}}, State1}
+                    {stop, {shutdown, {send_failed, Reason}},
+                     fail_all_send_waiters(Reason, State1)}
             end;
         flood ->
             {error, enhance_your_calm, State}
@@ -1216,23 +1336,38 @@ handle_frame(_StateName, {window_update, 0, Increment}, #state{conn_window_size 
         true ->
             %% Try to send buffered data
             State1 = State#state{conn_window_size = NewWindow},
-            State2 = flush_send_buffers(State1),
-            {ok, connected, State2}
+            case flush_send_buffers(State1) of
+                {ok, State2} ->
+                    {ok, connected, State2};
+                {error, Reason, State2} ->
+                    {stop, {shutdown, {send_failed, Reason}}, State2}
+            end
     end;
 
 handle_frame(_StateName, {window_update, StreamId, Increment}, #state{streams = Streams} = State) ->
     case maps:find(StreamId, Streams) of
-        {ok, #stream{window_size = Window} = Stream} ->
+        {ok, #stream{state = closed}} ->
+            %% RFC 9113 §5.1: ignore WINDOW_UPDATE frames received on a closed stream.
+            {ok, connected, State};
+        {ok, #stream{state = SState, window_size = Window} = Stream} ->
             NewWindow = Window + Increment,
             if
                 NewWindow > ?MAX_WINDOW_SIZE ->
                     {ok, connected,
                      reset_stream(StreamId, flow_control_error, State)};
-                true ->
+                SState =:= open; SState =:= half_closed_remote ->
                     Stream1 = Stream#stream{window_size = NewWindow},
                     State1 = State#state{streams = maps:put(StreamId, Stream1, Streams)},
-                    State2 = flush_stream_buffer(StreamId, State1),
-                    {ok, connected, State2}
+                    case flush_stream(StreamId, State1) of
+                        {ok, State2} ->
+                            {ok, connected, State2};
+                        {error, Reason, State2} ->
+                            {stop, {shutdown, {send_failed, Reason}},
+                             fail_all_send_waiters(Reason, State2)}
+                    end;
+                true ->
+                    Stream1 = Stream#stream{window_size = NewWindow},
+                    {ok, connected, State#state{streams = maps:put(StreamId, Stream1, Streams)}}
             end;
         error ->
             %% RFC 9113 §5.1: a frame other than HEADERS/PRIORITY on an idle
@@ -1333,18 +1468,24 @@ handle_settings(Settings, #state{mode = Mode, peer_settings = OldSettings} = Sta
                                     %% can unblock data already buffered on
                                     %% open streams, and no WINDOW_UPDATE will
                                     %% come to drain it.
-                                    State2 = case window_grew(OldSettings, MergedSettings) of
-                                        true -> flush_send_buffers(State1);
-                                        false -> State1
+                                    FlushRes = case window_grew(OldSettings, MergedSettings) of
+                                        true  -> flush_send_buffers(State1);
+                                        false -> {ok, State1}
                                     end,
-                                    notify_peer_settings(MergedSettings, State2),
-                                    %% RFC 9113 §6.5.2: a raised
-                                    %% SETTINGS_MAX_CONCURRENT_STREAMS can
-                                    %% free a slot for a refused request.
-                                    State3 = maybe_stream_available(State2),
-                                    {ok, NewStateName, State3};
+                                    case FlushRes of
+                                        {ok, State2} ->
+                                            notify_peer_settings(MergedSettings, State2),
+                                            %% RFC 9113 §6.5.2: a raised
+                                            %% SETTINGS_MAX_CONCURRENT_STREAMS can
+                                            %% free a slot for a refused request.
+                                            State3 = maybe_stream_available(State2),
+                                            {ok, NewStateName, State3};
+                                        {error, Reason, State2} ->
+                                            {stop, {shutdown, {send_failed, Reason}}, State2}
+                                    end;
                                 {error, Reason} ->
-                                    {stop, {shutdown, {send_failed, Reason}}, State1}
+                                    {stop, {shutdown, {send_failed, Reason}},
+                                     fail_all_send_waiters(Reason, State1)}
                             end;
                         {error, ErrCode} ->
                             {error, ErrCode, State}
@@ -1403,6 +1544,7 @@ apply_peer_settings(Settings, #state{encode_context = EncCtx, streams = Streams,
                 peer_max_frame_size = h2_settings:get(max_frame_size, Settings),
                 peer_initial_window_size = NewWindow,
                 peer_max_concurrent_streams = h2_settings:get(max_concurrent_streams, Settings),
+                peer_max_header_list_size = h2_settings:get(max_header_list_size, Settings),
                 encode_context = EncCtx1,
                 streams = Streams1
             }}
@@ -1424,6 +1566,10 @@ apply_local_settings(Settings, #state{decode_context = DecCtx, local_settings = 
     end,
     State#state{
         local_settings = Settings,
+        local_max_frame_size = h2_settings:get(max_frame_size, Settings),
+        local_initial_window_size = h2_settings:get(initial_window_size, Settings),
+        local_max_concurrent_streams = h2_settings:get(max_concurrent_streams, Settings),
+        local_max_header_list_size = h2_settings:get(max_header_list_size, Settings),
         decode_context = DecCtx2
     }.
 
@@ -1517,12 +1663,10 @@ handle_headers_new(StreamId, HeaderBlock, EndStream, EndHeaders, Mode, State) ->
 %% are still in open / half_closed_* (the three states that count toward the
 %% limit). Idle, reserved, and closed do not count. We only check the local
 %% setting because exceeding it is what the spec scopes to REFUSED_STREAM.
-peer_stream_limit_exceeded(Mode, #state{local_settings = Settings} = State) ->
-    case h2_settings:get(max_concurrent_streams, Settings) of
-        unlimited -> false;
-        N when is_integer(N) ->
-            count_peer_active_streams(Mode, State) >= N
-    end.
+peer_stream_limit_exceeded(_Mode, #state{local_max_concurrent_streams = unlimited}) ->
+    false;
+peer_stream_limit_exceeded(Mode, #state{local_max_concurrent_streams = N} = State) ->
+    count_peer_active_streams(Mode, State) >= N.
 
 %% O(1): peer_active_stream_count is kept in sync by put_stream/3. Mode is
 %% already baked into the counter (the connection's mode is fixed).
@@ -1755,8 +1899,18 @@ handle_server_initial(StreamId, Stream, Headers, Protocol, EndStream, State) ->
             end
     end.
 
-commit_server_initial(StreamId, Stream, Headers, Protocol, ExpectedCL, EndStream, State) ->
+commit_server_initial(StreamId, Stream, Headers, Protocol, ExpectedCL, EndStream,
+                      #state{default_stream_handler = DefaultHandler} = State) ->
     {Method, Path, OtherHeaders} = h2_headers:extract_request_headers(Headers),
+    %% END_STREAM on the request HEADERS means the request has no body. Emit
+    %% the trailing empty DATA event (buffered until a stream handler
+    %% registers, or sent to default_stream_handler if configured) so handlers
+    %% waiting on end-of-stream don't hang. Mirrors finalize_client_initial
+    %% and quic_h3.
+    RecvBuf = case EndStream andalso DefaultHandler =:= undefined of
+        true  -> [{data, StreamId, <<>>, true} | Stream#stream.recv_buffer];
+        false -> Stream#stream.recv_buffer
+    end,
     %% RFC 7540 §8.3: a CONNECT stream becomes a tunnel only once the 2xx
     %% response is sent. Keep tunnel=false here; handle_send_response flips it.
     Stream1 = Stream#stream{
@@ -1766,20 +1920,17 @@ commit_server_initial(StreamId, Stream, Headers, Protocol, ExpectedCL, EndStream
         tunnel = false,
         protocol = Protocol,
         expected_body_length = ExpectedCL,
-        body_forbidden = Method =:= <<"HEAD">>
+        body_forbidden = Method =:= <<"HEAD">>,
+        recv_buffer = RecvBuf
     },
     State1 = put_stream(StreamId, Stream1, State),
     State2 = State1#state{last_peer_stream_id =
                             max(StreamId, State1#state.last_peer_stream_id)},
     notify_owner({h2, self(), {request, StreamId, Method, Path, OtherHeaders}}, State2),
-    %% END_STREAM on the request HEADERS means the request has no body. Emit
-    %% the trailing empty DATA event (buffered until a stream handler
-    %% registers) so handlers waiting on end-of-stream don't hang. Mirrors
-    %% finalize_client_initial and quic_h3.
-    case EndStream of
+    case EndStream andalso is_pid(DefaultHandler) of
         true ->
-            State3 = dispatch_stream_event(StreamId, {data, StreamId, <<>>, true}, State2),
-            {ok, connected, State3};
+            _ = DefaultHandler ! {h2, self(), {data, StreamId, <<>>, true}},
+            {ok, connected, State2};
         false ->
             {ok, connected, State2}
     end.
@@ -1937,25 +2088,21 @@ goaway_timeout(Ms) when is_integer(Ms), Ms >= 0 -> Ms;
 goaway_timeout(Other) -> error({badarg, {goaway_timeout, Other}}).
 
 %% Enforce peer-advertised SETTINGS_MAX_HEADER_LIST_SIZE before encoding.
-check_peer_max_header_list_size(Headers, #state{peer_settings = PS}) ->
-    case h2_settings:get(max_header_list_size, PS) of
-        unlimited -> ok;
-        Max when is_integer(Max) ->
-            case h2_headers:header_list_size(Headers) > Max of
-                true  -> {error, header_list_too_large};
-                false -> ok
-            end
+check_peer_max_header_list_size(_Headers, #state{peer_max_header_list_size = unlimited}) ->
+    ok;
+check_peer_max_header_list_size(Headers, #state{peer_max_header_list_size = Max}) ->
+    case h2_headers:header_list_size(Headers) > Max of
+        true  -> {error, header_list_too_large};
+        false -> ok
     end.
 
 %% Enforce our SETTINGS_MAX_HEADER_LIST_SIZE on received decoded headers.
-check_local_max_header_list_size(Headers, #state{local_settings = LS}) ->
-    case h2_settings:get(max_header_list_size, LS) of
-        unlimited -> ok;
-        Max when is_integer(Max) ->
-            case h2_headers:header_list_size(Headers) > Max of
-                true  -> {error, protocol_error};
-                false -> ok
-            end
+check_local_max_header_list_size(_Headers, #state{local_max_header_list_size = unlimited}) ->
+    ok;
+check_local_max_header_list_size(Headers, #state{local_max_header_list_size = Max}) ->
+    case h2_headers:header_list_size(Headers) > Max of
+        true  -> {error, protocol_error};
+        false -> ok
     end.
 
 %% ============================================================================
@@ -2026,7 +2173,8 @@ handle_data_frame(StreamId, Data, EndStream, FlowControlled,
                             {Stream3, State1} = dispatch_data(StreamId, Stream2, Data, EndStream, State0a),
                             State2 = put_stream(StreamId, Stream3, State1),
 
-                            State3 = maybe_send_window_update(StreamId, FlowControlled, State2),
+                            PadBytes = FlowControlled - DataSize,
+                            State3 = maybe_send_window_update(StreamId, DataSize, PadBytes, State2),
 
                             case EndStream andalso Stream2#stream.state == closed of
                                 true ->
@@ -2145,18 +2293,46 @@ maybe_send_conn_window_update(_DataSize, #state{recv_conn_window_size = ConnWind
             State
     end.
 
-maybe_send_window_update(StreamId, DataSize, #state{local_settings = Settings,
-                                                     streams = Streams} = State) ->
-    InitialWindow = h2_settings:get(initial_window_size, Settings),
+maybe_send_window_update(StreamId, AppBytes, PadBytes,
+                         #state{local_initial_window_size = InitialWindow,
+                                streams = Streams} = State) ->
     Threshold = InitialWindow div 2,
     case maps:find(StreamId, Streams) of
-        %% Manual flow control (RFC 9113 §6.9): do NOT auto-replenish. Track the
-        %% bytes as unacked so consume/3 can replenish them on consumer progress.
-        %% This is what bounds a slow consumer's in-flight data to one window.
+        %% Manual flow control (RFC 9113 §6.1, §6.9): hold back receive credit
+        %% for delivered application bytes (`unacked') until consume/3, while
+        %% accounting for discarded DATA padding (`unacked_padding') internally
+        %% so padding never permanently reduces the stream window or deadlocks
+        %% padding-only frames.
+        {ok, #stream{flow_control = manual, state = SState,
+                     recv_window_size = StreamWindow,
+                     unacked = Unacked, unacked_padding = UnackedPad} = Stream}
+          when SState =:= open; SState =:= half_closed_local ->
+            NewUnacked = Unacked + AppBytes,
+            NewPad = UnackedPad + PadBytes,
+            case NewPad > 0 andalso (NewPad >= Threshold orelse StreamWindow =:= 0) of
+                true ->
+                    _ = send_frame(h2_frame:window_update(StreamId, NewPad), State),
+                    Stream1 = Stream#stream{recv_window_size = StreamWindow + NewPad,
+                                            unacked = NewUnacked,
+                                            unacked_padding = 0},
+                    State#state{streams = maps:put(StreamId, Stream1, Streams)};
+                false ->
+                    Stream1 = Stream#stream{unacked = NewUnacked,
+                                            unacked_padding = NewPad},
+                    State#state{streams = maps:put(StreamId, Stream1, Streams)}
+            end;
         {ok, #stream{flow_control = manual, unacked = Unacked} = Stream} ->
-            Stream1 = Stream#stream{unacked = Unacked + DataSize},
+            %% Remote side already ended (half_closed_remote/closed): no stream
+            %% WINDOW_UPDATE is needed; discard padding credit and keep unacked
+            %% app bytes so a trailing consume/3 remains a clean no-op.
+            Stream1 = Stream#stream{unacked = Unacked + AppBytes,
+                                    unacked_padding = 0},
             State#state{streams = maps:put(StreamId, Stream1, Streams)};
-        {ok, #stream{recv_window_size = StreamWindow} = Stream} when StreamWindow < Threshold ->
+        %% RFC 9113 §5.1: only replenish an auto stream whose remote side can
+        %% still send DATA (open or half_closed_local).
+        {ok, #stream{state = SState, recv_window_size = StreamWindow} = Stream}
+          when (SState =:= open orelse SState =:= half_closed_local),
+               StreamWindow < Threshold ->
             StreamIncrement = InitialWindow - StreamWindow,
             %% Best-effort: dead socket surfaces via {tcp_closed,_} / {ssl_closed,_}.
             _ = send_frame(h2_frame:window_update(StreamId, StreamIncrement), State),
@@ -2167,25 +2343,40 @@ maybe_send_window_update(StreamId, DataSize, #state{local_settings = Settings,
     end.
 
 %% Handle an explicit consume/3 call: replenish the stream receive window by up
-%% to the unacked byte count via WINDOW_UPDATE. No-op (but still `ok') for auto
-%% streams — auto windows are managed by maybe_send_window_update/3.
+%% to the unacked application byte count plus any internally discarded DATA
+%% padding credit via WINDOW_UPDATE. No-op (but still `ok') for auto streams —
+%% auto windows are managed by maybe_send_window_update/4.
 handle_consume(From, StreamId, ByteCount, #state{streams = Streams} = State) ->
     case maps:find(StreamId, Streams) of
-        {ok, #stream{flow_control = manual, recv_window_size = StreamWindow,
-                     unacked = Unacked} = Stream} ->
-            Ack = min(ByteCount, Unacked),
-            case Ack > 0 of
+        {ok, #stream{flow_control = manual, state = StreamState,
+                     recv_window_size = StreamWindow,
+                     unacked = Unacked, unacked_padding = UnackedPad} = Stream}
+          when StreamState =:= open; StreamState =:= half_closed_local ->
+            AppAck = min(ByteCount, Unacked),
+            TotalAck = AppAck + UnackedPad,
+            case TotalAck > 0 of
                 true ->
-                    _ = send_frame(h2_frame:window_update(StreamId, Ack), State),
-                    Stream1 = Stream#stream{recv_window_size = StreamWindow + Ack,
-                                            unacked = Unacked - Ack},
+                    _ = send_frame(h2_frame:window_update(StreamId, TotalAck), State),
+                    Stream1 = Stream#stream{recv_window_size = StreamWindow + TotalAck,
+                                            unacked = Unacked - AppAck,
+                                            unacked_padding = 0},
                     State1 = State#state{streams = maps:put(StreamId, Stream1, Streams)},
                     {keep_state, State1, [{reply, From, ok}]};
                 false ->
                     {keep_state, State, [{reply, From, ok}]}
             end;
+        {ok, #stream{flow_control = manual, unacked = Unacked,
+                     unacked_padding = UnackedPad} = Stream}
+          when Unacked > 0; UnackedPad > 0 ->
+            %% Peer already sent END_STREAM (half_closed_remote or closed):
+            %% no more DATA can arrive on this stream (RFC 9113 §5.1), so avoid
+            %% emitting a dead stream-level WINDOW_UPDATE.
+            Ack = min(ByteCount, Unacked),
+            Stream1 = Stream#stream{unacked = Unacked - Ack, unacked_padding = 0},
+            State1 = State#state{streams = maps:put(StreamId, Stream1, Streams)},
+            {keep_state, State1, [{reply, From, ok}]};
         {ok, _} ->
-            %% auto-mode stream: window already managed automatically.
+            %% auto-mode stream or nothing unacked.
             {keep_state, State, [{reply, From, ok}]};
         error ->
             {keep_state, State, [{reply, From, {error, unknown_stream}}]}
@@ -2203,15 +2394,15 @@ handle_send_request(From, Method, Path, Headers, EndStream,
             {keep_state, mark_stream_blocked(State),
              [{reply, From, {error, max_streams_exceeded}}]};
         ok ->
-            Host = proplists:get_value(<<"host">>, Headers),
-            case Method =:= <<"CONNECT">> andalso Host =:= undefined of
-                true ->
+            case extract_request_host(Headers) of
+                {error, _} = HostErr ->
+                    {keep_state, State, [{reply, From, HostErr}]};
+                {ok, undefined, _} when Method =:= <<"CONNECT">> ->
                     %% RFC 7540 §8.3: CONNECT carries :authority.
                     {keep_state, State, [{reply, From, {error, missing_authority}}]};
-                false ->
+                {ok, Host, RestHeaders} ->
                     AllHeaders = request_pseudo_headers(Method, Path, Scheme, Host)
-                                 ++ lists:filter(fun({N, _}) -> N =/= <<"host">> end,
-                                                 Headers),
+                                 ++ RestHeaders,
                     case check_outbound(request, AllHeaders, State) of
                         {error, _} = Err ->
                             {keep_state, State, [{reply, From, Err}]};
@@ -2224,6 +2415,21 @@ handle_send_request(From, Method, Path, Headers, EndStream,
     end;
 handle_send_request(From, _Method, _Path, _Headers, _EndStream, State) ->
     {keep_state, State, [{reply, From, {error, not_client}}]}.
+
+%% Extract at most one `host' header for translation into `:authority'.
+%% RFC 9110 §5.2, §7.2 / RFC 9113 §8.3.1: duplicate or conflicting Host fields
+%% are malformed and must not be silently dropped.
+extract_request_host(Headers) ->
+    extract_request_host(Headers, undefined, []).
+
+extract_request_host([], Host, Acc) ->
+    {ok, Host, lists:reverse(Acc)};
+extract_request_host([{<<"host">>, V} | Rest], undefined, Acc) ->
+    extract_request_host(Rest, V, Acc);
+extract_request_host([{<<"host">>, _} | _], _Host, _Acc) ->
+    {error, protocol_error};
+extract_request_host([H | Rest], Host, Acc) ->
+    extract_request_host(Rest, Host, [H | Acc]).
 
 %% Pseudo-headers of a request built from method, path and the `host' header.
 %% RFC 7540 §8.3: CONNECT omits :scheme and :path. For the other methods
@@ -2302,7 +2508,7 @@ client_stream_slot(_State) ->
 new_client_stream(Method, EndStream,
                   #state{next_stream_id = StreamId,
                          peer_initial_window_size = InitialWindow,
-                         local_settings = LocalSettings}) ->
+                         local_initial_window_size = RecvWindow}) ->
     #stream{
         id = StreamId,
         state = case EndStream of
@@ -2310,7 +2516,7 @@ new_client_stream(Method, EndStream,
                     false -> open
                 end,
         window_size = InitialWindow,
-        recv_window_size = h2_settings:get(initial_window_size, LocalSettings),
+        recv_window_size = RecvWindow,
         tunnel = false,
         request_method = Method
     }.
@@ -2343,11 +2549,12 @@ validate_outbound(request, Headers)  -> h2_headers:validate_outbound_request(Hea
 validate_outbound(response, Headers) -> h2_headers:validate_outbound_response(Headers);
 validate_outbound(trailers, Headers) -> h2_headers:validate_trailers(Headers, true).
 
-%% A socket write failed: the connection is over. Answer the caller with the
-%% reason and stop.
+%% A socket write failed: the connection is over. Answer the caller (and any
+%% parked blocking send_data/5 callers) with the reason and stop.
 send_failed(From, Reason, State) ->
+    State1 = fail_all_send_waiters(Reason, State),
     {stop_and_reply, {shutdown, {send_failed, Reason}},
-     [{reply, From, {error, Reason}}], State}.
+     [{reply, From, {error, Reason}}], State1}.
 
 %% Stream state once our END_STREAM has gone out (RFC 9113 §5.1).
 after_local_end(open)               -> half_closed_local;
@@ -2390,6 +2597,12 @@ handle_send_response(From, StreamId, Status, Headers, Opts,
             {keep_state, State, [{reply, From, {error, status_101_forbidden}}]};
         {ok, #stream{response_seen_final = true}} when Status < 200 ->
             %% RFC 9110 §15.2: interim responses precede the final one.
+            {keep_state, State, [{reply, From, {error, final_response_sent}}]};
+        {ok, #stream{state = StreamState, response_seen_final = true}}
+          when StreamState == open; StreamState == half_closed_remote ->
+            %% RFC 9113 §8.1: once a final (>= 200) response has been sent on a
+            %% stream, a second final response is forbidden while the stream is
+            %% still open or half_closed_remote.
             {keep_state, State, [{reply, From, {error, final_response_sent}}]};
         {ok, #stream{state = StreamState, request_method = ReqMethod} = Stream}
           when StreamState == open; StreamState == half_closed_remote ->
@@ -2459,101 +2672,374 @@ report_peer_settings(Opts) ->
     maps:get(report_peer_settings, Opts, false) =:= true.
 
 %% Combined response: status + headers + full body in one gen_statem call and a
-%% single socket write (HEADERS coalesced with the DATA frame). This halves the
-%% per-request round-trips and syscalls versus send_response + send_data. The
-%% fast path covers the common case; anything it does not cover replies
-%% `need_fallback' and h2:respond/5 retries via the granular API. Validation
-%% mirrors handle_send_response exactly.
-handle_respond(From, StreamId, Status, Headers, Body,
-               #state{mode = server, streams = Streams, encode_context = EncCtx,
-                      conn_window_size = ConnWindow,
-                      peer_max_frame_size = MaxFrameSize} = State) ->
+%% single socket write (HEADERS coalesced with DATA). Consecutive compatible
+%% `{respond, ...}' calls accumulate in #state.out_batch_* in exact FIFO order
+%% (no selective receive) and flush in one sock_send when the batch reaches
+%% ?GATHER_MAX_RESPONSES / ?GATHER_MAX_BYTES, when any non-respond event
+%% arrives, or when the mailbox-tail `flush_out_batch' message is processed.
+%% Callers receive `ok' only after sock_send succeeds. Anything the fast path
+%% cannot cover replies `need_fallback' and h2:respond/5 retries via the
+%% granular API. Validation mirrors handle_send_response exactly.
+handle_respond(From, StreamId, Status, Headers, Body, #state{mode = server} = State) ->
+    case stage_respond(StreamId, Status, Headers, Body, State) of
+        {staged, IoData, WireBytes, ClosedSid, State1} ->
+            enqueue_out_batch(From, StreamId, Status, Headers, Body,
+                              IoData, WireBytes, ClosedSid, State, State1);
+        {reply_only, Reply} ->
+            case flush_out_batch(State) of
+                {ok, State1, BatchReplies} ->
+                    {keep_state, State1, BatchReplies ++ [{reply, From, Reply}]};
+                {error, Reason, ErrReplies, State1} ->
+                    %% Never hand `need_fallback' back when the connection is
+                    %% stopping: h2:respond/5 would retry against the dying
+                    %% gen_statem instead of returning the transport failure.
+                    CallerReply = case Reply of
+                        need_fallback -> {error, Reason};
+                        _             -> Reply
+                    end,
+                    {stop_and_reply, {shutdown, {send_failed, Reason}},
+                     ErrReplies ++ [{reply, From, CallerReply}], State1}
+            end
+    end;
+handle_respond(From, _StreamId, _Status, _Headers, _Body, State) ->
+    case flush_out_batch(State) of
+        {ok, State1, BatchReplies} ->
+            {keep_state, State1, BatchReplies ++ [{reply, From, {error, not_server}}]};
+        {error, Reason, ErrReplies, State1} ->
+            {stop_and_reply, {shutdown, {send_failed, Reason}},
+             ErrReplies ++ [{reply, From, {error, not_server}}], State1}
+    end.
+
+%% Add a staged response to the pending outbound batch, enforcing both the
+%% response-count cap (?GATHER_MAX_RESPONSES) and byte budget (?GATHER_MAX_BYTES).
+%% If appending this response to an existing non-empty batch would exceed the
+%% byte budget, flush the earlier batch first and re-stage this response on the
+%% flushed state so no oversized multi-response batch is formed while an
+%% individual large response still makes immediate progress.
+enqueue_out_batch(From, StreamId, Status, Headers, Body,
+                  _IoData, WireBytes, _ClosedSid,
+                  #state{out_batch_count = Count, out_batch_bytes = Bytes} = OrigState,
+                  _State1)
+  when Count > 0, Bytes + WireBytes > ?GATHER_MAX_BYTES ->
+    case flush_out_batch(OrigState) of
+        {ok, FlushedState, PrevReplies} ->
+            case stage_respond(StreamId, Status, Headers, Body, FlushedState) of
+                {staged, Io2, Wire2, Closed2, State2} ->
+                    State3 = append_out_batch(From, Io2, Wire2, Closed2, State2),
+                    case should_flush_now(State3) of
+                        true ->
+                            case flush_out_batch(State3) of
+                                {ok, State4, MoreReplies} ->
+                                    {keep_state, State4, PrevReplies ++ MoreReplies};
+                                {error, Reason, ErrReplies, State4} ->
+                                    {stop_and_reply, {shutdown, {send_failed, Reason}},
+                                     PrevReplies ++ ErrReplies, State4}
+                            end;
+                        false ->
+                            {keep_state, schedule_out_flush(State3), PrevReplies}
+                    end;
+                {reply_only, Reply} ->
+                    {keep_state, FlushedState, PrevReplies ++ [{reply, From, Reply}]}
+            end;
+        {error, Reason, ErrReplies, StateErr} ->
+            {stop_and_reply, {shutdown, {send_failed, Reason}},
+             ErrReplies ++ [{reply, From, {error, Reason}}], StateErr}
+    end;
+enqueue_out_batch(From, _StreamId, _Status, _Headers, _Body,
+                  IoData, WireBytes, ClosedSid, _OrigState, State1) ->
+    State2 = append_out_batch(From, IoData, WireBytes, ClosedSid, State1),
+    case should_flush_now(State2) of
+        true ->
+            case flush_out_batch(State2) of
+                {ok, State3, Replies} ->
+                    {keep_state, State3, Replies};
+                {error, Reason, ErrReplies, State3} ->
+                    {stop_and_reply, {shutdown, {send_failed, Reason}}, ErrReplies, State3}
+            end;
+        false ->
+            {keep_state, schedule_out_flush(State2)}
+    end.
+
+append_out_batch(From, IoData, WireBytes, ClosedSid,
+                 #state{out_batch_io = IoAcc, out_batch_bytes = Bytes,
+                        out_batch_count = Count, out_batch_replies = Replies,
+                        out_batch_close_ids = CloseIds} = State) ->
+    CloseIds1 = case ClosedSid of
+        undefined -> CloseIds;
+        Sid       -> [Sid | CloseIds]
+    end,
+    State#state{
+        out_batch_io = [IoData | IoAcc],
+        out_batch_bytes = Bytes + WireBytes,
+        out_batch_count = Count + 1,
+        out_batch_replies = [{reply, From, ok} | Replies],
+        out_batch_close_ids = CloseIds1
+    }.
+
+should_flush_now(#state{out_batch_count = Count, out_batch_bytes = Bytes}) ->
+    Count >= ?GATHER_MAX_RESPONSES orelse Bytes >= ?GATHER_MAX_BYTES.
+
+schedule_out_flush(#state{out_flush_scheduled = true} = State) ->
+    State;
+schedule_out_flush(State) ->
+    self() ! flush_out_batch,
+    State#state{out_flush_scheduled = true}.
+
+handle_flush_out_batch(#state{out_batch_count = 0} = State) ->
+    {keep_state, State#state{out_flush_scheduled = false}};
+handle_flush_out_batch(State) ->
+    case flush_out_batch(State#state{out_flush_scheduled = false}) of
+        {ok, State1, Replies} ->
+            {keep_state, State1, Replies};
+        {error, Reason, ErrReplies, State1} ->
+            {stop_and_reply, {shutdown, {send_failed, Reason}}, ErrReplies, State1}
+    end.
+
+flush_out_batch_before_event(EventType, Event, State) ->
+    case flush_out_batch(State) of
+        {ok, State1, Replies} ->
+            {keep_state, State1, Replies ++ [{next_event, EventType, Event}]};
+        {error, Reason, ErrReplies, State1} ->
+            AllReplies = case EventType of
+                {call, From} -> ErrReplies ++ [{reply, From, {error, Reason}}];
+                _            -> ErrReplies
+            end,
+            {stop_and_reply, {shutdown, {send_failed, Reason}}, AllReplies, State1}
+    end.
+
+flush_out_batch(#state{out_batch_count = 0} = State) ->
+    {ok, State, []};
+flush_out_batch(#state{out_batch_io = IoAcc,
+                       out_batch_replies = RepliesAcc,
+                       out_batch_close_ids = CloseIds} = State) ->
+    BatchIo = case IoAcc of
+        [Single] -> Single;
+        _        -> lists:reverse(IoAcc)
+    end,
+    State0 = State#state{
+        out_batch_io = [],
+        out_batch_bytes = 0,
+        out_batch_count = 0,
+        out_batch_replies = [],
+        out_batch_close_ids = []
+    },
+    case sock_send(State0, BatchIo) of
+        ok ->
+            State1 = lists:foldl(fun(Sid, Acc) ->
+                close_stream(Sid, end_stream, Acc)
+            end, State0, lists:reverse(CloseIds)),
+            {ok, State1, lists:reverse(RepliesAcc)};
+        {error, Reason} ->
+            ErrReplies = [{reply, From, {error, Reason}}
+                          || {reply, From, _} <- lists:reverse(RepliesAcc)],
+            {error, Reason, ErrReplies, fail_all_send_waiters(Reason, State0)}
+    end.
+
+%% Stage one fast-path response without touching the socket yet: validate,
+%% HPACK-encode (advancing encode_context in wire order), build frame iodata,
+%% and advance stream/window state (deferring close_stream side effects until
+%% sock_send succeeds). Returns `{staged, IoData, WireBytes, ClosedSid, State1}'
+%% or `{reply_only, Reply}' (leaving State and encode_context untouched).
+stage_respond(StreamId, Status, Headers, Body,
+              #state{streams = Streams, encode_context = EncCtx,
+                     conn_window_size = ConnWindow,
+                     peer_max_frame_size = MaxFrameSize} = State) ->
     case maps:find(StreamId, Streams) of
-        _ when Status >= 100, Status < 200, Status =/= 101 ->
+        _ when Status =:= 101 ->
+            %% RFC 9113 §8.6: HTTP/2 MUST NOT generate 101 Switching Protocols.
+            {reply_only, {error, status_101_forbidden}};
+        _ when Status >= 100, Status < 200 ->
             %% respond/5 sends a complete response; a 1xx is interim and
             %% goes through send_response/4 (RFC 9110 §15.2).
-            {keep_state, State, [{reply, From, {error, informational_status}}]};
+            {reply_only, {error, informational_status}};
+        {ok, #stream{state = St, response_seen_final = true}}
+          when St == open; St == half_closed_remote ->
+            %% RFC 9113 §8.1: reject a second final response without touching
+            %% pending body data, response state, windows, or HPACK context.
+            {reply_only, {error, final_response_sent}};
         {ok, #stream{state = St, request_method = ReqMethod,
                      window_size = StreamWindow} = Stream}
           when (St == open orelse St == half_closed_remote)
-               andalso Status =/= 101
                andalso ReqMethod =/= <<"CONNECT">> ->
             AllHeaders = [{<<":status">>, integer_to_binary(Status)}
                           | h2_headers:outbound_response_headers(Status, Headers)],
             case check_outbound(response, AllHeaders, State) of
                 {error, _} = Err ->
-                    {keep_state, State, [{reply, From, Err}]};
+                    {reply_only, Err};
                 ok ->
-                    {HeaderBlock, EncCtx1} = h2_hpack:encode(AllHeaders, EncCtx),
                     NoContent = h2_headers:no_content_status(ReqMethod, Status),
-                    HeadersFit = byte_size(HeaderBlock) =< MaxFrameSize,
                     BodySize = byte_size(Body),
                     if
-                        %% Headers-only end-of-stream (no-content response,
-                        %% whose body is dropped, or empty body).
-                        %% send_header_block also handles CONTINUATION for big
-                        %% blocks.
-                        NoContent orelse BodySize =:= 0 ->
-                            case send_header_block(StreamId, HeaderBlock, true, State) of
-                                ok ->
-                                    finish_respond(From, StreamId,
-                                                   Stream#stream{no_content_sent = NoContent},
-                                                   AllHeaders, EncCtx1, St, 0, State);
-                                {error, R} ->
-                                    send_failed(From, R, State)
-                            end;
-                        %% Coalesce HEADERS + every DATA frame into one write
-                        %% when the whole body is within the peer's
-                        %% flow-control windows and the coalesce cap.
-                        %% HeadersFit keeps the HEADERS within one frame;
-                        %% data_frames/4 chunks the body to MaxFrameSize.
-                        %% BodySize > 0 here (the empty/forbidden case is
-                        %% handled by the branch above).
-                        HeadersFit
-                        andalso BodySize =< ConnWindow
-                        andalso BodySize =< StreamWindow
-                        andalso BodySize =< ?MAX_COALESCED_BODY_BYTES ->
-                            IoData = [h2_frame:encode(
-                                        h2_frame:headers(StreamId, HeaderBlock, false))
-                                      | data_frames(StreamId, Body, MaxFrameSize, true)],
-                            case sock_send(State, IoData) of
-                                ok ->
-                                    finish_respond(From, StreamId, Stream, AllHeaders,
-                                                   EncCtx1, St, BodySize, State);
-                                {error, R} ->
-                                    send_failed(From, R, State)
-                            end;
-                        %% Oversized headers/body: let the granular path split
-                        %% frames and apply flow control. Drop EncCtx1 so the
-                        %% dynamic table is only updated once, by the fallback
-                        %% encode.
+                        %% Reject bodies exceeding the per-stream send buffer cap
+                        %% atomically BEFORE HPACK encoding or writing HEADERS,
+                        %% so no orphan 200 HEADERS leak onto the wire and the
+                        %% caller can recover cleanly (e.g. granular chunking).
+                        not NoContent andalso BodySize > ?MAX_SEND_BUFFER_BYTES ->
+                            {reply_only, {error, send_buffer_full}};
                         true ->
-                            {keep_state, State, [{reply, From, need_fallback}]}
+                            {HeaderBlock, EncCtx1} = h2_hpack:encode(AllHeaders, EncCtx),
+                            HdrLen = byte_size(HeaderBlock),
+                            HeadersFit = HdrLen =< MaxFrameSize,
+                            if
+                                %% Headers-only end-of-stream (no-content response,
+                                %% whose body is dropped, or empty body). Handles
+                                %% CONTINUATION frames when HdrLen > MaxFrameSize.
+                                NoContent orelse BodySize =:= 0 ->
+                                    {IoData, WireBytes} =
+                                        end_stream_header_block_iodata(
+                                            StreamId, HeaderBlock, MaxFrameSize),
+                                    {ClosedSid, State1} = stage_complete_respond(
+                                        StreamId, Stream#stream{no_content_sent = NoContent},
+                                        AllHeaders, EncCtx1, St, 0, State),
+                                    {staged, IoData, WireBytes, ClosedSid, State1};
+                                %% Coalesce HEADERS + every flow-control-ready DATA
+                                %% frame into one write (up to ?MAX_COALESCED_BODY_BYTES),
+                                %% and buffer any flow-control-blocked remainder right
+                                %% here (bounded by ?MAX_SEND_BUFFER_BYTES) instead of
+                                %% falling back to two extra calls + double HPACK encode.
+                                HeadersFit ->
+                                    Available = max(0, min(ConnWindow, StreamWindow)),
+                                    ToSend = min(min(Available, ?MAX_COALESCED_BODY_BYTES), BodySize),
+                                    HdrPrefix = <<HdrLen:24, ?HEADERS:8, ?FLAG_END_HEADERS:8,
+                                                  0:1, StreamId:31>>,
+                                    if
+                                        ToSend =:= BodySize ->
+                                            IoData = [HdrPrefix, HeaderBlock
+                                                      | data_frames(StreamId, Body, MaxFrameSize, true)],
+                                            {ClosedSid, State1} = stage_complete_respond(
+                                                StreamId, Stream, AllHeaders, EncCtx1, St,
+                                                BodySize, State),
+                                            WireBytes = HdrLen + 9
+                                                        + data_frames_wire_bytes(BodySize, MaxFrameSize),
+                                            {staged, IoData, WireBytes, ClosedSid, State1};
+                                        ToSend > 0 ->
+                                            <<SendData:ToSend/binary, Remaining/binary>> = Body,
+                                            IoData = [HdrPrefix, HeaderBlock
+                                                      | data_frames(StreamId, SendData,
+                                                                    MaxFrameSize, false)],
+                                            Stream1 = Stream#stream{
+                                                response_headers = AllHeaders,
+                                                response_seen_final = true,
+                                                window_size = StreamWindow - ToSend,
+                                                send_buffer = Remaining,
+                                                pending_end_stream = true
+                                            },
+                                            State1 = enqueue_send(
+                                                StreamId, Stream1,
+                                                State#state{
+                                                    encode_context = EncCtx1,
+                                                    conn_window_size = ConnWindow - ToSend
+                                                }),
+                                            WireBytes = HdrLen + 9
+                                                        + data_frames_wire_bytes(ToSend, MaxFrameSize),
+                                            {staged, IoData, WireBytes, undefined, State1};
+                                        true ->
+                                            %% Peer window is currently 0: write HEADERS now
+                                            %% and queue the full body for WINDOW_UPDATE.
+                                            Stream1 = Stream#stream{
+                                                response_headers = AllHeaders,
+                                                response_seen_final = true,
+                                                send_buffer = Body,
+                                                pending_end_stream = true
+                                            },
+                                            State1 = enqueue_send(
+                                                StreamId, Stream1,
+                                                State#state{encode_context = EncCtx1}),
+                                            {staged, [HdrPrefix, HeaderBlock], HdrLen + 9,
+                                             undefined, State1}
+                                    end;
+                                %% Oversized headers (>MaxFrameSize) with BodySize =<
+                                %% MAX_SEND_BUFFER_BYTES: let the granular path emit
+                                %% CONTINUATION frames and send Body. Drop EncCtx1 so
+                                %% the dynamic table is updated once by the fallback.
+                                true ->
+                                    {reply_only, need_fallback}
+                            end
+                    end
+            end;
+        {ok, #stream{state = St, request_method = <<"CONNECT">>}}
+          when St == open; St == half_closed_remote ->
+            %% Preserve CONNECT error precedence (banned tunnel header ->
+            %% check_outbound -> atomic send_buffer_full before promoting to
+            %% tunnel or committing headers).
+            IsTunnel = Status >= 200 andalso Status < 300,
+            AllHeaders = [{<<":status">>, integer_to_binary(Status)}
+                          | h2_headers:outbound_response_headers(Status, Headers)],
+            Checked = case IsTunnel andalso
+                           h2_headers:has_banned_tunnel_header(Headers) of
+                true  -> {error, banned_header_in_tunnel_response};
+                false -> check_outbound(response, AllHeaders, State)
+            end,
+            case Checked of
+                {error, _} = Err ->
+                    {reply_only, Err};
+                ok ->
+                    NoContent = h2_headers:no_content_status(<<"CONNECT">>, Status),
+                    case not NoContent andalso byte_size(Body) > ?MAX_SEND_BUFFER_BYTES of
+                        true  -> {reply_only, {error, send_buffer_full}};
+                        false -> {reply_only, need_fallback}
                     end
             end;
         {ok, _} ->
-            %% Wrong stream state: let the granular path produce the right error.
-            {keep_state, State, [{reply, From, need_fallback}]};
+            {reply_only, {error, invalid_stream_state}};
         error ->
-            {keep_state, State, [{reply, From, {error, unknown_stream}}]}
-    end;
-handle_respond(From, _StreamId, _Status, _Headers, _Body, State) ->
-    {keep_state, State, [{reply, From, {error, not_server}}]}.
+            {reply_only, {error, unknown_stream}}
+    end.
 
-%% Commit the post-send stream/window state for handle_respond. BodySize is 0
-%% for headers-only responses. Matches the open->half_closed_local /
-%% half_closed_remote->closed transition used by the granular send path.
-finish_respond(From, StreamId, #stream{window_size = StreamWindow} = Stream,
-               AllHeaders, EncCtx1, OldState, BodySize,
-               #state{conn_window_size = ConnWindow} = State) ->
-    NewSt = after_local_end(OldState),
-    Stream1 = Stream#stream{response_headers = AllHeaders, state = NewSt,
+%% Exact wire byte count for DATA frames emitted by data_frames/4 for a
+%% non-empty payload of Size bytes chunked at MaxFrameSize (9-byte header per
+%% DATA frame).
+data_frames_wire_bytes(0, _MaxFrameSize) ->
+    0;
+data_frames_wire_bytes(Size, MaxFrameSize) ->
+    NumFrames = (Size + MaxFrameSize - 1) div MaxFrameSize,
+    Size + NumFrames * 9.
+
+%% Stage stream/window updates for a completed respond/5 without triggering
+%% close_stream / maybe_drained / stream_available before sock_send succeeds.
+%% Keeping the staged stream in `half_closed_local' preserves exact active
+%% stream counts and rejects any duplicate respond/5 in the same batch; when
+%% the stream also ended remotely (`half_closed_remote'), flush_out_batch runs
+%% `close_stream(StreamId, end_stream, ...)' immediately after sock_send == ok.
+stage_complete_respond(StreamId, #stream{window_size = StreamWindow} = Stream,
+                       AllHeaders, EncCtx1, OldState, BodySize,
+                       #state{streams = Streams, conn_window_size = ConnWindow} = State) ->
+    ClosedSid = case after_local_end(OldState) of
+        closed -> StreamId;
+        _      -> undefined
+    end,
+    Stream1 = Stream#stream{response_headers = AllHeaders,
+                            state = half_closed_local,
                             response_seen_final = true,
                             window_size = StreamWindow - BodySize},
-    State0 = put_stream(StreamId, Stream1, State),
-    State1 = State0#state{encode_context = EncCtx1,
-                          conn_window_size = ConnWindow - BodySize},
-    {keep_state, close_if_ended(StreamId, NewSt, State1), [{reply, From, ok}]}.
+    State1 = State#state{
+        streams = maps:put(StreamId, Stream1, Streams),
+        encode_context = EncCtx1,
+        conn_window_size = ConnWindow - BodySize
+    },
+    {ClosedSid, State1}.
+
+end_stream_header_block_iodata(StreamId, HeaderBlock, MaxFrameSize) ->
+    Len = byte_size(HeaderBlock),
+    case Len =< MaxFrameSize of
+        true ->
+            Flags = ?FLAG_END_STREAM bor ?FLAG_END_HEADERS,
+            {[<<Len:24, ?HEADERS:8, Flags:8, 0:1, StreamId:31>>, HeaderBlock], Len + 9};
+        false ->
+            <<First:MaxFrameSize/binary, Rest/binary>> = HeaderBlock,
+            {ContIo, ContBytes} = continuation_iodata(StreamId, Rest, MaxFrameSize),
+            {[<<MaxFrameSize:24, ?HEADERS:8, ?FLAG_END_STREAM:8, 0:1, StreamId:31>>, First | ContIo],
+             MaxFrameSize + 9 + ContBytes}
+    end.
+
+continuation_iodata(StreamId, Rest, MaxFrameSize) when byte_size(Rest) =< MaxFrameSize ->
+    Len = byte_size(Rest),
+    {[<<Len:24, ?CONTINUATION:8, ?FLAG_END_HEADERS:8, 0:1, StreamId:31>>, Rest], Len + 9};
+continuation_iodata(StreamId, Rest, MaxFrameSize) ->
+    <<Chunk:MaxFrameSize/binary, More/binary>> = Rest,
+    {TailIo, TailBytes} = continuation_iodata(StreamId, More, MaxFrameSize),
+    {[<<MaxFrameSize:24, ?CONTINUATION:8, 0:8, 0:1, StreamId:31>>, Chunk | TailIo],
+     MaxFrameSize + 9 + TailBytes}.
 
 %% RFC 9113 §4.2: a HEADERS frame's payload must not exceed
 %% SETTINGS_MAX_FRAME_SIZE advertised by the peer. If our encoded block is
@@ -2581,30 +3067,38 @@ send_continuations(StreamId, Rest, MaxFrameSize, State) ->
         {error, _} = Err -> Err
     end.
 
-%% Build an iolist of DATA frames covering Body, each at most MaxFrameSize, so
-%% the whole batch goes out in one socket write. END_STREAM is set only on the
-%% final frame, and only when End is true. An empty Body yields no frame unless
-%% End is set (then a single empty END_STREAM frame). Pure: no socket, no state.
+%% Build a flat iolist of DATA frames covering Body, each at most MaxFrameSize,
+%% so the whole batch goes out in one socket write with minimal iolist depth.
+%% END_STREAM is set only on the final frame, and only when End is true. An
+%% empty Body yields no frame unless End is set (then a single empty END_STREAM
+%% frame). Pure: no socket, no state.
 data_frames(_StreamId, <<>>, _MaxFrameSize, false) ->
     [];
 data_frames(StreamId, <<>>, _MaxFrameSize, true) ->
-    [h2_frame:encode_iodata({data, StreamId, <<>>, true})];
-data_frames(StreamId, Bin, MaxFrameSize, End) when byte_size(Bin) =< MaxFrameSize ->
-    [h2_frame:encode_iodata({data, StreamId, Bin, End})];
+    [<<0:24, ?DATA:8, ?FLAG_END_STREAM:8, 0:1, StreamId:31>>];
+data_frames(StreamId, Bin, MaxFrameSize, false) when byte_size(Bin) =< MaxFrameSize ->
+    Len = byte_size(Bin),
+    [<<Len:24, ?DATA:8, 0:8, 0:1, StreamId:31>>, Bin];
+data_frames(StreamId, Bin, MaxFrameSize, true) when byte_size(Bin) =< MaxFrameSize ->
+    Len = byte_size(Bin),
+    [<<Len:24, ?DATA:8, ?FLAG_END_STREAM:8, 0:1, StreamId:31>>, Bin];
 data_frames(StreamId, Bin, MaxFrameSize, End) ->
     <<Chunk:MaxFrameSize/binary, Rest/binary>> = Bin,
-    [h2_frame:encode_iodata({data, StreamId, Chunk, false})
+    [<<MaxFrameSize:24, ?DATA:8, 0:8, 0:1, StreamId:31>>, Chunk
      | data_frames(StreamId, Rest, MaxFrameSize, End)].
 
 %% Buffer the payload onto the stream's send_buffer (with cap check), then
-%% drain at most one DATA frame synchronously. If more remains and the
-%% windows still allow it, flush_stream_one_chunk/2 self-casts so the
-%% gen_statem yields between frames — that way inbound frames (PING,
-%% WINDOW_UPDATE, RST_STREAM) get processed instead of queuing up for the
+%% drain one flow-control-ready coalesced batch of DATA frames (bounded by
+%% ?MAX_COALESCED_BODY_BYTES) synchronously. If more remains and the windows
+%% still allow it, flush_stream_one_chunk/2 self-casts `{flush_stream, StreamId}'
+%% so the gen_statem yields between cap-sized batches — that way inbound frames
+%% (PING, WINDOW_UPDATE, RST_STREAM) get processed instead of queuing up for the
 %% duration of a multi-megabyte body.
 handle_send_data(From, StreamId, Data, EndStream, #state{streams = Streams} = State) ->
     case maps:find(StreamId, Streams) of
-        {ok, #stream{state = StreamState, send_buffer = Buffer} = Stream}
+        {ok, #stream{state = StreamState, send_buffer = Buffer,
+                     pending_end_stream = false,
+                     pending_trailers = undefined} = Stream}
           when StreamState == open; StreamState == half_closed_remote ->
             case byte_size(Buffer) + byte_size(Data) > ?MAX_SEND_BUFFER_BYTES of
                 true ->
@@ -2628,15 +3122,18 @@ handle_send_data(From, StreamId, Data, EndStream, #state{streams = Streams} = St
             {keep_state, State, [{reply, From, {error, unknown_stream}}]}
     end.
 
-%% Blocking send: append the data and drain a chunk. If the window already
-%% accepted everything, reply `ok'. Otherwise park the caller on the stream's
-%% send_waiters until the buffer drains (flush_stream/2 releases it) or the
-%% per-call timer fires with {error, timeout}. Parking the caller is what bounds
-%% buffering: it cannot enqueue more until this call returns.
+%% Blocking send: append the data and drain one coalesced batch (up to
+%% ?MAX_COALESCED_BODY_BYTES). If the window already accepted everything, reply
+%% `ok'. Otherwise park the caller on the stream's send_waiters until the buffer
+%% drains (flush_stream/2 releases it) or the per-call timer fires with
+%% {error, timeout}. Parking the caller is what bounds buffering: it cannot
+%% enqueue more until this call returns.
 handle_send_data_blocking(From, StreamId, Data, EndStream, Timeout,
                           #state{streams = Streams} = State) ->
     case maps:find(StreamId, Streams) of
-        {ok, #stream{state = StreamState, send_buffer = Buffer} = Stream}
+        {ok, #stream{state = StreamState, send_buffer = Buffer,
+                     pending_end_stream = false,
+                     pending_trailers = undefined} = Stream}
           when StreamState == open; StreamState == half_closed_remote ->
             NewBuffer = <<Buffer/binary, Data/binary>>,
             Stream1 = Stream#stream{send_buffer = NewBuffer,
@@ -2714,6 +3211,22 @@ settle_send_waiters(#stream{send_buffer = Buffer, pending_end_stream = PendingEn
         gen_statem:reply(From, Reply)
     end, Waiters).
 
+%% Fail every parked blocking send_data/5 waiter on any stream with
+%% `{error, Reason}', cancelling its timer and clearing send_waiters so no
+%% waiter is ever replied twice or left indefinitely blocked on transport error.
+fail_all_send_waiters(Reason, #state{streams = Streams} = State) ->
+    Streams1 = maps:map(fun
+        (_Id, #stream{send_waiters = []} = S) ->
+            S;
+        (_Id, #stream{send_waiters = Waiters} = S) ->
+            lists:foreach(fun({From, TimerRef}) ->
+                ok = cancel_timer(TimerRef),
+                gen_statem:reply(From, {error, Reason})
+            end, Waiters),
+            S#stream{send_waiters = []}
+    end, Streams),
+    State#state{streams = Streams1}.
+
 %% Fire {error, timeout} to the parked caller whose timer expired and drop it.
 release_send_waiter_timeout(TimerRef, #state{streams = Streams} = State) ->
     maps:fold(fun(StreamId, #stream{send_waiters = Waiters} = Stream, AccState) ->
@@ -2726,12 +3239,14 @@ release_send_waiter_timeout(TimerRef, #state{streams = Streams} = State) ->
         end
     end, State, Streams).
 
-%% Drain one chunk, release any satisfied blocking-send waiters, then emit any
-%% trailers that were queued behind the buffered DATA. The single choke point
-%% used by every flush trigger.
+%% Drain one coalesced batch (up to ?MAX_COALESCED_BODY_BYTES), release any
+%% satisfied blocking-send waiters, then emit any trailers that were queued
+%% behind the buffered DATA. The single choke point used by every flush trigger.
 flush_stream(StreamId, State) ->
     case flush_stream_one_chunk(StreamId, State) of
-        {ok, State1} ->
+        {ok, State1, false} ->
+            {ok, State1};
+        {ok, State1, true} ->
             State2 = release_send_waiters_if_drained(StreamId, State1),
             maybe_flush_pending_trailers(StreamId, State2);
         {error, _Reason, _State1} = Err ->
@@ -2740,11 +3255,13 @@ flush_stream(StreamId, State) ->
 
 %% Once a stream's send_buffer has fully drained, emit any trailers that were
 %% deferred by handle_send_trailers so END_STREAM never overtakes the DATA.
+%% RFC 9113 §5.1 / §6.4: only emit on streams still eligible to send.
 maybe_flush_pending_trailers(StreamId, #state{streams = Streams} = State) ->
     case maps:find(StreamId, Streams) of
-        {ok, #stream{send_buffer = <<>>, pending_end_stream = false,
+        {ok, #stream{state = SState, send_buffer = <<>>, pending_end_stream = false,
                      pending_trailers = Trailers} = Stream}
-          when Trailers =/= undefined ->
+          when (SState =:= open orelse SState =:= half_closed_remote),
+               Trailers =/= undefined ->
             emit_trailers_frame(StreamId, Trailers, Stream, State);
         _ ->
             {ok, State}
@@ -2755,7 +3272,9 @@ handle_send_trailers(From, StreamId, Trailers, #state{streams = Streams} = State
         {ok, #stream{tunnel = true}} ->
             %% RFC 7540 §8.3: trailers are forbidden on a CONNECT tunnel.
             {keep_state, State, [{reply, From, {error, tunnel_no_trailers}}]};
-        {ok, #stream{state = StreamState, send_buffer = Buffer} = Stream}
+        {ok, #stream{state = StreamState, send_buffer = Buffer,
+                     pending_end_stream = false,
+                     pending_trailers = undefined} = Stream}
           when StreamState == open; StreamState == half_closed_remote ->
             case check_outbound(trailers, Trailers, State) of
                 {error, _} = Err ->
@@ -2813,9 +3332,88 @@ handle_cancel_stream(From, StreamId, ErrorCode, #state{streams = Streams} = Stat
             {keep_state, State, [{reply, From, {error, unknown_stream}}]}
     end.
 
+%% Atomic recovery when a server request handler raises an unhandled exception:
+%%   - Before final headers (including after 1xx only): send a 500 response
+%%     ("Internal Server Error", or headers-only END_STREAM for HEAD). If the
+%%     peer's max_header_list_size rejects even the 500 header block, reset
+%%     with INTERNAL_ERROR so the stream does not leak.
+%%   - Complete response already committed (including buffered pending_end_stream
+%%     or deferred pending_trailers): leave intact so it drains cleanly.
+%%   - Incomplete response with final headers already sent (open or
+%%     half_closed_remote, no pending END_STREAM or trailers): emit a checked
+%%     RST_STREAM(INTERNAL_ERROR) write (not counted against peer-abuse
+%%     MadeYouReset budgets) and close the stream only if the write succeeds;
+%%     propagate transport errors through send_failed/3.
+%%   - Already closed, half_closed_local, or unknown stream: no-op.
+handle_handler_crash(From, StreamId, #state{mode = server, streams = Streams,
+                                            encode_context = EncCtx} = State) ->
+    case maps:find(StreamId, Streams) of
+        {ok, #stream{state = StreamState, response_seen_final = false,
+                     request_method = ReqMethod} = Stream}
+          when StreamState == open; StreamState == half_closed_remote ->
+            AllHeaders = [{<<":status">>, <<"500">>}],
+            case check_outbound(response, AllHeaders, State) of
+                {error, _} ->
+                    handler_crash_reset(From, StreamId, State);
+                ok ->
+                    {HeaderBlock, EncCtx1} = h2_hpack:encode(AllHeaders, EncCtx),
+                    NoContent = h2_headers:no_content_status(ReqMethod, 500),
+                    case send_header_block(StreamId, HeaderBlock, NoContent, State) of
+                        {error, SendReason} ->
+                            send_failed(From, SendReason, State);
+                        ok when NoContent ->
+                            NewState = after_local_end(StreamState),
+                            Stream1 = Stream#stream{response_headers = AllHeaders,
+                                                    response_seen_final = true,
+                                                    no_content_sent = true,
+                                                    state = NewState},
+                            State1 = put_stream(StreamId, Stream1,
+                                                State#state{encode_context = EncCtx1}),
+                            {keep_state, close_if_ended(StreamId, NewState, State1),
+                             [{reply, From, ok}]};
+                        ok ->
+                            Stream1 = Stream#stream{response_headers = AllHeaders,
+                                                    response_seen_final = true,
+                                                    send_buffer = <<"Internal Server Error">>,
+                                                    pending_end_stream = true},
+                            State1 = put_stream(StreamId, Stream1,
+                                                State#state{encode_context = EncCtx1}),
+                            case flush_stream(StreamId, State1) of
+                                {ok, State2} ->
+                                    {keep_state, State2, [{reply, From, ok}]};
+                                {error, SendReason, State2} ->
+                                    send_failed(From, SendReason, State2)
+                            end
+                    end
+            end;
+        {ok, #stream{state = StreamState, response_seen_final = true,
+                     pending_end_stream = false, pending_trailers = undefined}}
+          when StreamState == open; StreamState == half_closed_remote ->
+            handler_crash_reset(From, StreamId, State);
+        _ ->
+            {keep_state, State, [{reply, From, ok}]}
+    end;
+handle_handler_crash(From, _StreamId, State) ->
+    {keep_state, State, [{reply, From, {error, not_server}}]}.
+
+%% Checked RST_STREAM(INTERNAL_ERROR) write for server handler-crash recovery.
+%% Does not touch sent_rst_flood (application handler crashes are not peer
+%% abuse). Closes the stream only after the transport write succeeds; on write
+%% error, propagates the original reason through send_failed/3 so the
+%% connection stops and all parked blocking senders settle once.
+handler_crash_reset(From, StreamId, State) ->
+    case send_frame(h2_frame:rst_stream(StreamId, internal_error), State) of
+        ok ->
+            State1 = close_stream(StreamId, rst, State),
+            {keep_state, State1, [{reply, From, ok}]};
+        {error, SendReason} ->
+            send_failed(From, SendReason, State)
+    end.
+
 handle_set_stream_handler(From, StreamId, Pid, Opts, #state{streams = Streams} = State) ->
     case maps:find(StreamId, Streams) of
-        {ok, #stream{recv_buffer = Buf} = Stream} ->
+        {ok, #stream{recv_buffer = Buf, flow_control = OldFlow,
+                     unacked = Unacked, unacked_padding = UnackedPad} = Stream} ->
             %% Default: the connection replays every previously-buffered event
             %% (response/data/trailers/informational/stream_reset) to the handler
             %% pid, in arrival order, so anything that raced ahead of registration
@@ -2823,13 +3421,27 @@ handle_set_stream_handler(From, StreamId, Pid, Opts, #state{streams = Streams} =
             %% get the raw DATA buffer back as [{Data,Fin}] and forward it by hand
             %% (kept for the existing WebSocket/MASQUE callers).
             HandToCaller = maps:get(drain_buffer, Opts, false),
-            FlowControl = case maps:get(flow_control, Opts, Stream#stream.flow_control) of
+            FlowControl = case maps:get(flow_control, Opts, OldFlow) of
                 manual -> manual;
                 _      -> auto
             end,
+            {NewUnacked, NewUnackedPad} = case FlowControl of
+                auto   -> {0, 0};
+                manual -> {Unacked, UnackedPad}
+            end,
             Stream1 = Stream#stream{handler = Pid, recv_buffer = [],
-                                    flow_control = FlowControl},
+                                    flow_control = FlowControl,
+                                    unacked = NewUnacked,
+                                    unacked_padding = NewUnackedPad},
             State1 = put_stream(StreamId, Stream1, State),
+            %% If transitioning manual -> auto while bytes (app data or padding)
+            %% were held unacked, replenish the receive window so the stream
+            %% cannot stall.
+            State2 = case OldFlow =:= manual andalso FlowControl =:= auto
+                          andalso (Unacked > 0 orelse UnackedPad > 0) of
+                true  -> maybe_send_window_update(StreamId, 0, 0, State1);
+                false -> State1
+            end,
             Ordered = lists:reverse(Buf),
             Reply = case HandToCaller of
                 true ->
@@ -2844,7 +3456,7 @@ handle_set_stream_handler(From, StreamId, Pid, Opts, #state{streams = Streams} =
                     end, Ordered),
                     ok
             end,
-            {keep_state, State1, [{reply, From, Reply}]};
+            {keep_state, State2, [{reply, From, Reply}]};
         error ->
             {keep_state, State, [{reply, From, {error, unknown_stream}}]}
     end.
@@ -2866,10 +3478,11 @@ dispatch_data(StreamId, Stream, Data, Fin, State) ->
 %% Route a stream-scoped event for an *in-flight* (not-yet-committed) #stream
 %% record, returning the possibly-updated record plus state. One choke point for
 %% every per-stream event (data/response/trailers/informational/stream_reset):
-%%   1. handler registered      -> deliver to the handler pid
-%%   2. dispatch_mode = buffer  -> hold in recv_buffer for later replay
-%%   3. client, no handler      -> deliver to the owner (legacy client behaviour)
-%%   4. server, no handler      -> buffer (legacy "buffer until set_stream_handler")
+%%   1. per-stream handler registered -> deliver to the handler pid
+%%   2. dispatch_mode = buffer        -> hold in recv_buffer for later replay
+%%   3. client, no handler            -> deliver to the owner (legacy client)
+%%   4. server, default_stream_handler set -> deliver to default_stream_handler
+%%   5. server, no handler            -> buffer (legacy "buffer until set_stream_handler")
 dispatch_stream_event_inflight(_StreamId, #stream{handler = Pid} = Stream, Event, State)
   when is_pid(Pid) ->
     _ = Pid ! {h2, self(), Event},
@@ -2880,6 +3493,11 @@ dispatch_stream_event_inflight(_StreamId, #stream{dispatch_mode = buffer,
 dispatch_stream_event_inflight(_StreamId, #stream{} = Stream, Event,
                                #state{mode = client} = State) ->
     notify_owner({h2, self(), Event}, State),
+    {Stream, State};
+dispatch_stream_event_inflight(_StreamId, #stream{} = Stream, Event,
+                               #state{default_stream_handler = Pid} = State)
+  when is_pid(Pid) ->
+    _ = Pid ! {h2, self(), Event},
     {Stream, State};
 dispatch_stream_event_inflight(_StreamId, #stream{recv_buffer = Buf} = Stream, Event, State) ->
     {Stream#stream{recv_buffer = [Event | Buf]}, State}.
@@ -2955,7 +3573,7 @@ handle_call_early(From, Request, StateName, #state{waiters = Waiters} = State) -
         get_peer_settings ->
             {keep_state, State, [{reply, From, State#state.peer_settings}]};
         peername ->
-            {keep_state, State, [{reply, From, do_peername(State)}]};
+            {keep_state, State, [{reply, From, State#state.peer}]};
         peercert ->
             {keep_state, State, [{reply, From, State#state.peercert}]};
         connection_info ->
@@ -3011,14 +3629,14 @@ handle_stream_call(From, {send_response, StreamId, Status, Headers}, State) ->
     handle_send_response(From, StreamId, Status, Headers, State);
 handle_stream_call(From, {send_response, StreamId, Status, Headers, Opts}, State) ->
     handle_send_response(From, StreamId, Status, Headers, Opts, State);
-handle_stream_call(From, {respond, StreamId, Status, Headers, Body}, State) ->
-    handle_respond(From, StreamId, Status, Headers, Body, State);
 handle_stream_call(From, {send_trailers, StreamId, Trailers}, State) ->
     after_response_gate(From, StreamId, State, fun() ->
         handle_send_trailers(From, StreamId, Trailers, State)
     end);
 handle_stream_call(From, {cancel_stream, StreamId, ErrorCode}, State) ->
     handle_cancel_stream(From, StreamId, ErrorCode, State);
+handle_stream_call(From, {handler_crash, StreamId}, State) ->
+    handle_handler_crash(From, StreamId, State);
 handle_stream_call(From, {set_stream_handler, StreamId, Pid, Opts}, State) ->
     handle_set_stream_handler(From, StreamId, Pid, Opts, State);
 handle_stream_call(From, {unset_stream_handler, StreamId}, State) ->
@@ -3033,7 +3651,7 @@ handle_call_common(From, Request, _StateName, State) ->
         get_peer_settings ->
             {keep_state, State, [{reply, From, State#state.peer_settings}]};
         peername ->
-            {keep_state, State, [{reply, From, do_peername(State)}]};
+            {keep_state, State, [{reply, From, State#state.peer}]};
         peercert ->
             {keep_state, State, [{reply, From, State#state.peercert}]};
         connection_info ->
@@ -3045,12 +3663,14 @@ handle_call_common(From, Request, _StateName, State) ->
             {keep_state, State, [{reply, From, {error, unknown_request}}]}
     end.
 
-do_peername(#state{socket = undefined}) ->
-    {error, not_connected};
-do_peername(#state{socket = Socket, transport = gen_tcp}) ->
-    inet:peername(Socket);
-do_peername(#state{socket = Socket, transport = ssl}) ->
-    ssl:peername(Socket).
+%% @doc The peer address of a socket, as `peername/1' answers it.
+-spec sock_peername(gen_tcp:socket() | ssl:sslsocket()) ->
+    {ok, {inet:ip_address(), inet:port_number()}} | {error, term()}.
+sock_peername(Socket) ->
+    case is_ssl_socket(Socket) of
+        true  -> ssl:peername(Socket);
+        false -> inet:peername(Socket)
+    end.
 
 %% @doc The peer certificate of a socket, as `peercert/1' answers it.
 -spec sock_peercert(gen_tcp:socket() | ssl:sslsocket()) ->
@@ -3110,7 +3730,8 @@ handle_common(cast, {flush_stream, StreamId}, _StateName, State) ->
     case flush_stream(StreamId, State) of
         {ok, State1} -> {keep_state, State1};
         {error, Reason, State1} ->
-            {stop, {shutdown, {send_failed, Reason}}, State1}
+            {stop, {shutdown, {send_failed, Reason}},
+             fail_all_send_waiters(Reason, State1)}
     end;
 %% A blocking send_data/5 waiter's deadline elapsed before its buffer drained.
 handle_common(info, {timeout, TimerRef, send_timeout}, _StateName, State) ->
@@ -3139,17 +3760,18 @@ validate_stream_id(StreamId, server, #state{last_peer_stream_id = LastPeer}) ->
 
 get_or_create_stream(StreamId, #state{streams = Streams,
                                        peer_initial_window_size = InitialWindow,
-                                       local_settings = LocalSettings} = _State) ->
+                                       local_initial_window_size = RecvWindow,
+                                       default_flow_control = DefaultFlow} = _State) ->
     case maps:find(StreamId, Streams) of
         {ok, Stream} ->
             Stream;
         error ->
-            RecvWindow = h2_settings:get(initial_window_size, LocalSettings),
             #stream{
                 id = StreamId,
                 state = idle,
                 window_size = InitialWindow,
-                recv_window_size = RecvWindow
+                recv_window_size = RecvWindow,
+                flow_control = DefaultFlow
             }
     end.
 
@@ -3253,10 +3875,13 @@ close_stream(StreamId, Reason, #state{streams = Streams} = State0) ->
             %% closed stream, so an infinity-blocked sender would hang for
             %% the connection's lifetime. Settle the waiters instead.
             settle_send_waiters(Stream, Reason),
+            {Stream0, State0a} = dequeue_send(Stream, State0),
             put_stream(StreamId,
-                       Stream#stream{state = closed, closed_reason = Reason,
-                                     send_waiters = []},
-                       State0);
+                       Stream0#stream{state = closed, closed_reason = Reason,
+                                      send_buffer = <<>>, pending_end_stream = false,
+                                      pending_trailers = undefined,
+                                      send_waiters = []},
+                       State0a);
         error ->
             State0
     end,
@@ -3286,29 +3911,294 @@ verify_stream_counts(Pid) ->
                           peer_active => PC, recomputed_peer_active => RP}}
     end.
 
-flush_send_buffers(#state{streams = Streams} = State) ->
-    maps:fold(fun(StreamId, _Stream, AccState) ->
-        flush_stream_buffer(StreamId, AccState)
-    end, State, Streams).
+%% Store Stream (whose `#stream.state' has NOT changed) and enqueue StreamId
+%% into send_queue if not already queued. Keeps send_queue strictly bounded to
+%% live streams with pending outbound DATA/END_STREAM, with no duplicates.
+enqueue_send(StreamId, #stream{send_queue_key = Key} = Stream,
+             #state{streams = Streams} = State) when Key =/= undefined ->
+    State#state{streams = maps:put(StreamId, Stream, Streams)};
+enqueue_send(StreamId, Stream,
+             #state{streams = Streams, send_queue = Q, send_queue_seq = Seq} = State) ->
+    Seq1 = Seq + 1,
+    State#state{
+        streams = maps:put(StreamId, Stream#stream{send_queue_key = Seq1}, Streams),
+        send_queue = gb_trees:enter(Seq1, StreamId, Q),
+        send_queue_seq = Seq1
+    }.
 
-%% Backwards-compatible wrapper used by callers that don't care about
-%% transport errors at the call site (peer-driven WINDOW_UPDATE handler,
-%% flush_send_buffers fold). The actual draining is one chunk at a time;
-%% remaining bytes drain via self-casts handled in connected/3.
-flush_stream_buffer(StreamId, State) ->
-    case flush_stream(StreamId, State) of
-        {ok, State1} -> State1;
-        %% Best-effort: a dead socket surfaces via {tcp_closed,_} /
-        %% {ssl_closed,_} and terminates the connection shortly after.
-        {error, _Reason, State1} -> State1
+%% Remove Stream from send_queue if queued, clearing its send_queue_key.
+%% O(1) when not queued; O(log K) when queued.
+dequeue_send(#stream{send_queue_key = undefined} = Stream, State) ->
+    {Stream, State};
+dequeue_send(#stream{send_queue_key = Key} = Stream, #state{send_queue = Q} = State) ->
+    {Stream#stream{send_queue_key = undefined},
+     State#state{send_queue = gb_trees:delete_any(Key, Q)}}.
+
+%% Drain only streams with buffered outbound DATA in FIFO order, stopping
+%% immediately once conn_window_size hits 0 or every queued stream has been
+%% visited once (streams blocked on their own stream window stay queued for
+%% their stream-level WINDOW_UPDATE). Ready frames across multiple streams are
+%% staged purely first and committed (stream state, waiter release, closure,
+%% self-casts, deferred trailers) only after sock_send succeeds.
+%% Returns `{ok, NewState}' or `{error, Reason, NewState}' (with all parked
+%% blocking send_data/5 waiters failed on transport error).
+flush_send_buffers(#state{conn_window_size = W} = State) when W =< 0 ->
+    {ok, State};
+flush_send_buffers(#state{send_queue = Q, conn_window_size = ConnWindow,
+                          send_queue_seq = Seq} = State) ->
+    case gb_trees:is_empty(Q) of
+        true  -> {ok, State};
+        false -> flush_send_queue(gb_trees:size(Q), 0, [], [], ConnWindow, Q, Seq, State)
     end.
 
-%% Send AT MOST one DATA frame from the stream's send_buffer. If more
-%% remains and the windows have room, self-cast `{flush_stream, StreamId}'
-%% so the gen_statem yields between chunks instead of monopolising the
-%% scheduler on multi-megabyte bodies. Returns:
-%%   {ok, NewState}             - sent (or nothing to send right now)
-%%   {error, Reason, NewState}  - transport error, caller decides shutdown
+flush_send_queue(0, _Bytes, IoAcc, Commits, ConnWindow, Q, Seq, OrigState) ->
+    commit_flush_batch(IoAcc, Commits, ConnWindow, Q, Seq, OrigState);
+flush_send_queue(_N, _Bytes, IoAcc, Commits, ConnWindow, Q, Seq, OrigState)
+  when ConnWindow =< 0 ->
+    commit_flush_batch(IoAcc, Commits, ConnWindow, Q, Seq, OrigState);
+flush_send_queue(N, Bytes, IoAcc, Commits, ConnWindow, Q, Seq, OrigState)
+  when Bytes >= ?MAX_COALESCED_BODY_BYTES ->
+    case commit_flush_batch(IoAcc, Commits, ConnWindow, Q, Seq, OrigState) of
+        {ok, #state{conn_window_size = W1, send_queue = Q1, send_queue_seq = Seq1} = State1} ->
+            flush_send_queue(N, 0, [], [], W1, Q1, Seq1, State1);
+        {error, _Reason, _State1} = Err ->
+            Err
+    end;
+flush_send_queue(N, Bytes, IoAcc, Commits, ConnWindow, Q, Seq,
+                 #state{streams = Streams,
+                        peer_max_frame_size = MaxFrameSize} = OrigState) ->
+    case gb_trees:is_empty(Q) of
+        true ->
+            commit_flush_batch(IoAcc, Commits, ConnWindow, Q, Seq, OrigState);
+        false ->
+            {_OldKey, StreamId, Q1} = gb_trees:take_smallest(Q),
+            case maps:find(StreamId, Streams) of
+                {ok, #stream{send_buffer = <<>>, pending_end_stream = true,
+                             state = SState}}
+                  when SState =:= open; SState =:= half_closed_remote ->
+                    Io = h2_frame:encode_iodata(h2_frame:data(StreamId, <<>>, true)),
+                    Commit = {empty_end, StreamId},
+                    flush_send_queue(N - 1, Bytes + 9, [Io | IoAcc],
+                                     [Commit | Commits], ConnWindow, Q1, Seq, OrigState);
+                {ok, #stream{send_buffer = <<>>, state = SState}}
+                  when SState =:= open; SState =:= half_closed_remote ->
+                    Commit = {drained_empty, StreamId},
+                    flush_send_queue(N - 1, Bytes, IoAcc,
+                                     [Commit | Commits], ConnWindow, Q1, Seq, OrigState);
+                {ok, #stream{send_buffer = Buffer, window_size = StreamWindow,
+                             pending_end_stream = PendingEnd,
+                             state = StreamState}}
+                  when StreamState =:= open; StreamState =:= half_closed_remote ->
+                    Available = min(ConnWindow, StreamWindow),
+                    Room = ?MAX_COALESCED_BODY_BYTES - Bytes,
+                    ToSend = min(min(Available, Room), byte_size(Buffer)),
+                    case ToSend =< 0 of
+                        true ->
+                            %% Blocked on stream window: keep queued for its WINDOW_UPDATE.
+                            Seq1 = Seq + 1,
+                            Q2 = gb_trees:enter(Seq1, StreamId, Q1),
+                            Commit = {requeue, StreamId, Seq1},
+                            flush_send_queue(N - 1, Bytes, IoAcc, [Commit | Commits],
+                                             ConnWindow, Q2, Seq1, OrigState);
+                        false ->
+                            <<SendData:ToSend/binary, Remaining/binary>> = Buffer,
+                            IsEnd = PendingEnd andalso Remaining == <<>>,
+                            Io = data_frames(StreamId, SendData, MaxFrameSize, IsEnd),
+                            NewConnWindow = ConnWindow - ToSend,
+                            NewStreamWindow = StreamWindow - ToSend,
+                            StillPending = Remaining =/= <<>>,
+                            NewStreamState = case IsEnd of
+                                true  -> after_local_end(StreamState);
+                                false -> StreamState
+                            end,
+                            NeedsCast = StillPending
+                                        andalso NewConnWindow > 0
+                                        andalso NewStreamWindow > 0
+                                        andalso NewStreamState =/= closed,
+                            {Q2, Seq2, NewKey} = case StillPending
+                                                      andalso NewStreamState =/= closed of
+                                true ->
+                                    S1 = Seq + 1,
+                                    {gb_trees:enter(S1, StreamId, Q1), S1, S1};
+                                false ->
+                                    {Q1, Seq, undefined}
+                            end,
+                            Commit = {chunk, StreamId, ToSend, Remaining, IsEnd,
+                                      NewKey, NeedsCast},
+                            flush_send_queue(N - 1, Bytes + ToSend, [Io | IoAcc],
+                                             [Commit | Commits], NewConnWindow,
+                                             Q2, Seq2, OrigState)
+                    end;
+                _ ->
+                    flush_send_queue(N - 1, Bytes, IoAcc, Commits,
+                                     ConnWindow, Q1, Seq, OrigState)
+            end
+    end.
+
+commit_flush_batch([], Commits, ConnWindow, Q, Seq, OrigState) ->
+    State0 = OrigState#state{conn_window_size = ConnWindow,
+                             send_queue = Q,
+                             send_queue_seq = Seq},
+    apply_flush_commits(lists:reverse(Commits), State0);
+commit_flush_batch(IoAcc, Commits, ConnWindow, Q, Seq, OrigState) ->
+    BatchIo = case IoAcc of
+        [Single] -> Single;
+        _        -> lists:reverse(IoAcc)
+    end,
+    case sock_send(OrigState, BatchIo) of
+        {error, Reason} ->
+            %% Transport write failed: do NOT commit staged stream transitions,
+            %% closures, or waiter `ok' replies. Fail all parked blocking
+            %% callers with `{error, Reason}' and propagate the failure so the
+            %% connection terminates cleanly.
+            {error, Reason, fail_all_send_waiters(Reason, OrigState)};
+        ok ->
+            State0 = OrigState#state{conn_window_size = ConnWindow,
+                                     send_queue = Q,
+                                     send_queue_seq = Seq},
+            apply_flush_commits(lists:reverse(Commits), State0)
+    end.
+
+%% Two-phase commit after a successful coalesced DATA write:
+%%   Phase 1 (`apply_data_commits/4'): purely commit EVERY staged DATA
+%%     transition, window decrement, queue update, drained blocking-waiter
+%%     `ok' reply, and stream closure (no socket I/O — cannot fail).
+%%   Phase 2 (`flush_deferred_trailers/2'): emit deferred trailer HEADERS in
+%%     commit order. If any trailer write fails, fail ONLY the remaining
+%%     unsatisfied waiters (every waiter whose DATA already wrote was settled
+%%     once in Phase 1) and propagate `{error, Reason, State}'.
+apply_flush_commits(Commits, State) ->
+    {State1, TrailerSidsRev, CastSidsRev} = apply_data_commits(Commits, State, [], []),
+    case flush_deferred_trailers(lists:reverse(TrailerSidsRev), State1) of
+        {ok, State2} ->
+            lists:foreach(fun(Sid) ->
+                gen_statem:cast(self(), {flush_stream, Sid})
+            end, lists:reverse(CastSidsRev)),
+            {ok, State2};
+        {error, Reason, StateErr} ->
+            {error, Reason, fail_all_send_waiters(Reason, StateErr)}
+    end.
+
+apply_data_commits([], State, TrailerSids, CastSids) ->
+    {State, TrailerSids, CastSids};
+apply_data_commits([Entry | Rest], State, TrailerSids, CastSids) ->
+    {State1, TrailerSids1, CastSids1} =
+        apply_data_commit(Entry, State, TrailerSids, CastSids),
+    apply_data_commits(Rest, State1, TrailerSids1, CastSids1).
+
+apply_data_commit({requeue, StreamId, NewKey}, #state{streams = Streams} = State,
+                  TrailerSids, CastSids) ->
+    case maps:find(StreamId, Streams) of
+        {ok, Stream} ->
+            State1 = State#state{
+                streams = maps:put(StreamId, Stream#stream{send_queue_key = NewKey}, Streams)
+            },
+            {State1, TrailerSids, CastSids};
+        error ->
+            {State, TrailerSids, CastSids}
+    end;
+apply_data_commit({empty_end, StreamId}, #state{streams = Streams} = State,
+                  TrailerSids, CastSids) ->
+    case maps:find(StreamId, Streams) of
+        {ok, #stream{state = SState, pending_trailers = Trailers} = Stream} ->
+            NewStreamState = after_local_end(SState),
+            Stream1 = Stream#stream{
+                pending_end_stream = false,
+                send_queue_key = undefined,
+                state = NewStreamState
+            },
+            State1 = put_stream(StreamId, Stream1, State),
+            State2 = release_send_waiters_if_drained(StreamId, State1),
+            case NewStreamState =:= closed andalso SState =:= half_closed_remote of
+                true ->
+                    {close_stream(StreamId, end_stream, State2), TrailerSids, CastSids};
+                false ->
+                    TrailerSids1 = maybe_add_trailer_sid(StreamId, Trailers, TrailerSids),
+                    {State2, TrailerSids1, CastSids}
+            end;
+        error ->
+            {State, TrailerSids, CastSids}
+    end;
+apply_data_commit({drained_empty, StreamId}, #state{streams = Streams} = State,
+                  TrailerSids, CastSids) ->
+    case maps:find(StreamId, Streams) of
+        {ok, #stream{pending_trailers = Trailers} = Stream} ->
+            State1 = State#state{
+                streams = maps:put(StreamId, Stream#stream{send_queue_key = undefined}, Streams)
+            },
+            State2 = release_send_waiters_if_drained(StreamId, State1),
+            TrailerSids1 = maybe_add_trailer_sid(StreamId, Trailers, TrailerSids),
+            {State2, TrailerSids1, CastSids};
+        error ->
+            {State, TrailerSids, CastSids}
+    end;
+apply_data_commit({chunk, StreamId, ToSend, Remaining, IsEnd, NewKey, NeedsCast},
+                  #state{streams = Streams} = State, TrailerSids, CastSids) ->
+    case maps:find(StreamId, Streams) of
+        {ok, #stream{state = StreamState, window_size = StreamWindow,
+                     pending_end_stream = PendingEnd,
+                     pending_trailers = Trailers} = Stream} ->
+            StillPending = Remaining =/= <<>>,
+            NewStreamState = case IsEnd of
+                true  -> after_local_end(StreamState);
+                false -> StreamState
+            end,
+            Stream1 = Stream#stream{
+                send_buffer = Remaining,
+                window_size = StreamWindow - ToSend,
+                pending_end_stream = PendingEnd andalso StillPending,
+                send_queue_key = NewKey,
+                state = NewStreamState
+            },
+            State1 = case NewStreamState =/= StreamState of
+                true  -> put_stream(StreamId, Stream1, State);
+                false -> State#state{streams = maps:put(StreamId, Stream1, Streams)}
+            end,
+            CastSids1 = case NeedsCast of
+                true  -> [StreamId | CastSids];
+                false -> CastSids
+            end,
+            case StillPending of
+                true ->
+                    {State1, TrailerSids, CastSids1};
+                false ->
+                    State2 = release_send_waiters_if_drained(StreamId, State1),
+                    case NewStreamState =:= closed
+                         andalso StreamState =:= half_closed_remote of
+                        true ->
+                            {close_stream(StreamId, end_stream, State2),
+                             TrailerSids, CastSids1};
+                        false ->
+                            TrailerSids1 = maybe_add_trailer_sid(StreamId, Trailers, TrailerSids),
+                            {State2, TrailerSids1, CastSids1}
+                    end
+            end;
+        error ->
+            {State, TrailerSids, CastSids}
+    end.
+
+maybe_add_trailer_sid(_StreamId, undefined, Acc) -> Acc;
+maybe_add_trailer_sid(StreamId, _Trailers, Acc)  -> [StreamId | Acc].
+
+flush_deferred_trailers([], State) ->
+    {ok, State};
+flush_deferred_trailers([StreamId | Rest], State) ->
+    case maybe_flush_pending_trailers(StreamId, State) of
+        {ok, State1} ->
+            flush_deferred_trailers(Rest, State1);
+        {error, _Reason, _State1} = Err ->
+            Err
+    end.
+
+%% Send one flow-control-ready coalesced batch of DATA frames from the stream's
+%% send_buffer (bounded by ?MAX_COALESCED_BODY_BYTES). If more remains and the
+%% windows have room, self-cast `{flush_stream, StreamId}' so the gen_statem
+%% yields between batches; if blocked on a window, keep the stream queued in
+%% send_queue. Returns:
+%%   {ok, NewState, NeedsPostDrain} - sent (or nothing to send); NeedsPostDrain
+%%                                    is true only when send_waiters or
+%%                                    pending_trailers exist and buffer drained
+%%   {error, Reason, NewState}      - transport error, caller decides shutdown
 flush_stream_one_chunk(StreamId, #state{streams = Streams,
                                          conn_window_size = ConnWindow,
                                          peer_max_frame_size = MaxFrameSize} = State) ->
@@ -3318,18 +4208,38 @@ flush_stream_one_chunk(StreamId, #state{streams = Streams,
           when SState =:= open; SState =:= half_closed_remote ->
             %% Empty body with END_STREAM still needs an empty DATA frame
             %% on the wire to half-close the stream peer-side.
-            emit_end_stream_data(StreamId, Stream, State);
-        {ok, #stream{send_buffer = <<>>}} ->
-            {ok, State};
+            case emit_end_stream_data(StreamId, Stream, State) of
+                {ok, State1} ->
+                    NeedsPost = Stream#stream.send_waiters =/= []
+                                orelse Stream#stream.pending_trailers =/= undefined,
+                    {ok, State1, NeedsPost};
+                {error, _Reason, _State1} = Err ->
+                    Err
+            end;
+        {ok, #stream{state = SState, send_buffer = <<>>, send_waiters = Waiters,
+                     pending_trailers = Trailers,
+                     send_queue_key = Key} = Stream}
+          when SState =:= open; SState =:= half_closed_remote ->
+            State1 = case Key of
+                undefined -> State;
+                _ ->
+                    {Stream1, State0} = dequeue_send(Stream, State),
+                    State0#state{streams = maps:put(StreamId, Stream1, Streams)}
+            end,
+            {ok, State1, Waiters =/= [] orelse Trailers =/= undefined};
         {ok, #stream{send_buffer = Buffer, window_size = StreamWindow,
-                     pending_end_stream = PendingEnd, state = StreamState} = Stream} ->
+                     pending_end_stream = PendingEnd, state = StreamState,
+                     send_waiters = Waiters,
+                     pending_trailers = Trailers} = Stream}
+          when StreamState =:= open; StreamState =:= half_closed_remote ->
             Available = min(ConnWindow, StreamWindow),
             %% Stage the whole flow-control-ready batch (bounded by the coalesce
             %% cap) and write it in one go, chunked to MaxFrameSize frames.
             ToSend = min(min(Available, ?MAX_COALESCED_BODY_BYTES), byte_size(Buffer)),
             case ToSend =< 0 of
                 true ->
-                    {ok, State};
+                    %% Blocked on connection or stream window: ensure queued.
+                    {ok, enqueue_send(StreamId, Stream, State), false};
                 false ->
                     <<SendData:ToSend/binary, Remaining/binary>> = Buffer,
                     IsEnd = PendingEnd andalso Remaining == <<>>,
@@ -3344,34 +4254,54 @@ flush_stream_one_chunk(StreamId, #state{streams = Streams,
                             end,
                             NewConnWindow = ConnWindow - ToSend,
                             NewStreamWindow = StreamWindow - ToSend,
+                            StillPending = Remaining =/= <<>>,
                             Stream1 = Stream#stream{
                                 send_buffer = Remaining,
                                 window_size = NewStreamWindow,
-                                pending_end_stream = PendingEnd andalso Remaining =/= <<>>,
+                                pending_end_stream = PendingEnd andalso StillPending,
                                 state = NewStreamState
                             },
-                            State0 = put_stream(StreamId, Stream1, State),
+                            State0 = case StillPending andalso NewStreamState =/= closed of
+                                true ->
+                                    enqueue_send(StreamId, Stream1, State);
+                                false ->
+                                    {Stream2, StateA} = dequeue_send(Stream1, State),
+                                    case NewStreamState =/= StreamState of
+                                        true  -> put_stream(StreamId, Stream2, StateA);
+                                        false -> StateA#state{streams = maps:put(StreamId, Stream2, Streams)}
+                                    end
+                            end,
                             State1 = State0#state{conn_window_size = NewConnWindow},
                             State2 = case NewStreamState =:= closed
                                          andalso StreamState =:= half_closed_remote of
                                 true  -> close_stream(StreamId, end_stream, State1);
                                 false -> State1
                             end,
-                            case Remaining =/= <<>>
+                            case StillPending
                                  andalso NewConnWindow > 0
                                  andalso NewStreamWindow > 0
                                  andalso NewStreamState =/= closed of
                                 true ->
                                     gen_statem:cast(self(),
                                                     {flush_stream, StreamId}),
-                                    {ok, State2};
+                                    {ok, State2, false};
                                 false ->
-                                    {ok, State2}
+                                    NeedsPost = (not StillPending)
+                                                andalso (Waiters =/= []
+                                                         orelse Trailers =/= undefined),
+                                    {ok, State2, NeedsPost}
                             end
                     end
             end;
+        {ok, #stream{send_queue_key = Key} = Stream} when Key =/= undefined ->
+            %% Stream is closed or half_closed_local: drop any stale queue entry
+            %% and emit nothing (RFC 9113 §5.1 / §6.4).
+            {Stream1, State0} = dequeue_send(Stream, State),
+            {ok, State0#state{streams = maps:put(StreamId, Stream1, Streams)}, false};
+        {ok, _} ->
+            {ok, State, false};
         error ->
-            {ok, State}
+            {ok, State, false}
     end.
 
 %% Emit an empty DATA frame with END_STREAM=1 to half-close the stream on
@@ -3383,9 +4313,10 @@ emit_end_stream_data(StreamId, #stream{state = StreamState} = Stream, State) ->
             {error, Reason, State};
         ok ->
             NewStreamState = after_local_end(StreamState),
-            Stream1 = Stream#stream{pending_end_stream = false,
-                                    state = NewStreamState},
-            State1 = put_stream(StreamId, Stream1, State),
+            {Stream0, State0} = dequeue_send(Stream, State),
+            Stream1 = Stream0#stream{pending_end_stream = false,
+                                     state = NewStreamState},
+            State1 = put_stream(StreamId, Stream1, State0),
             State2 = case NewStreamState =:= closed
                          andalso StreamState =:= half_closed_remote of
                 true  -> close_stream(StreamId, end_stream, State1);
@@ -3582,17 +4513,23 @@ notify_owner(Msg, #state{owner = Owner}) ->
     Owner ! Msg,
     ok.
 
-%% Deliver Event to every distinct registered stream handler. Used on
-%% connection-wide teardown (GOAWAY / closed) so a per-stream bidi process is
-%% told its connection is going away even though it does not own the connection.
+%% Deliver Event to every distinct registered stream handler (and any
+%% connection-level default_stream_handler). Used on connection-wide teardown
+%% (GOAWAY / closed) so a per-stream bidi process or embedder router is told
+%% its connection is going away even though it does not own the connection.
 %% The owner is excluded — it is notified separately, exactly once.
-notify_all_handlers(Event, #state{streams = Streams, owner = Owner}) ->
+notify_all_handlers(Event, #state{streams = Streams, owner = Owner,
+                                  default_stream_handler = DefaultHandler}) ->
+    Pids0 = case is_pid(DefaultHandler) andalso DefaultHandler =/= Owner of
+        true  -> #{DefaultHandler => true};
+        false -> #{}
+    end,
     Pids = maps:fold(fun(_Id, #stream{handler = Pid}, Acc)
                            when is_pid(Pid), Pid =/= Owner ->
                              Acc#{Pid => true};
                         (_Id, _Stream, Acc) ->
                              Acc
-                     end, #{}, Streams),
+                     end, Pids0, Streams),
     _ = [Pid ! {h2, self(), Event} || Pid <- maps:keys(Pids)],
     ok.
 
@@ -3641,4 +4578,666 @@ settings_to_list_test_() ->
     [?_assert(lists:member({16#2b67, 1}, L)),
      ?_assert(lists:member({?SETTINGS_ENABLE_PUSH, 0}, L)),
      ?_assertEqual(2, length(L))].
+
+%% When a deferred trailer write fails during batched post-drain commit,
+%% apply_flush_commits/2 must propagate `{error, closed, _}' and fail any
+%% remaining parked send_waiters on other streams rather than swallowing it.
+deferred_trailer_write_failure_propagates_test() ->
+    {ok, LS} = gen_tcp:listen(0, [binary, {active, false}]),
+    {ok, Port} = inet:port(LS),
+    {ok, Client} = gen_tcp:connect("127.0.0.1", Port, [binary, {active, false}]),
+    {ok, Sock} = gen_tcp:accept(LS, 5000),
+    ok = gen_tcp:close(Sock),
+    ok = gen_tcp:close(Client),
+    ok = gen_tcp:close(LS),
+    WaiterTag = make_ref(),
+    OtherFrom = {self(), WaiterTag},
+    S1 = #stream{id = 1, state = open, window_size = 65535, recv_window_size = 65535,
+                 send_buffer = <<>>, pending_end_stream = false,
+                 pending_trailers = [{<<"grpc-status">>, <<"0">>}]},
+    S3 = #stream{id = 3, state = open, window_size = 0, recv_window_size = 65535,
+                 send_buffer = <<"blocked">>, send_waiters = [{OtherFrom, undefined}]},
+    State = #state{
+        mode = server,
+        socket = Sock,
+        transport = gen_tcp,
+        owner = self(),
+        local_settings = h2_settings:default(),
+        peer_settings = h2_settings:default(),
+        encode_context = h2_hpack:new_context(),
+        decode_context = h2_hpack:new_context(),
+        streams = #{1 => S1, 3 => S3},
+        active_stream_count = 2,
+        peer_active_stream_count = 2,
+        conn_window_size = 65535,
+        recv_conn_window_size = 65535
+    },
+    ?assertMatch({error, closed, _},
+                 apply_flush_commits([{drained_empty, 1}], State)),
+    %% The parked waiter on stream 3 must have received `{error, closed}'.
+    ?assertEqual({error, closed},
+                 receive {WaiterTag, R} -> R after 1000 -> error(waiter_not_failed) end).
+
+%% Invariant check for the bounded FIFO send_queue: every queued entry maps to
+%% a distinct live stream with matching send_queue_key, and vice versa.
+assert_send_queue_invariant(#state{send_queue = Q, streams = Streams,
+                                   active_stream_count = AC}) ->
+    Entries = gb_trees:to_list(Q),
+    Ids = [Id || {_K, Id} <- Entries],
+    ?assert(gb_trees:size(Q) =< AC),
+    ?assertEqual(length(Ids), length(lists:usort(Ids))),
+    lists:foreach(fun({K, Id}) ->
+        #stream{state = S, send_queue_key = Key} = maps:get(Id, Streams),
+        ?assert(S =:= open orelse S =:= half_closed_remote),
+        ?assertEqual(K, Key)
+    end, Entries),
+    maps:foreach(fun(Id, #stream{send_queue_key = Key}) ->
+        case Key of
+            undefined -> ok;
+            K -> ?assertEqual({value, Id}, gb_trees:lookup(K, Q))
+        end
+    end, Streams).
+
+send_queue_primitives_invariant_test() ->
+    S0 = #state{
+        mode = server,
+        socket = undefined,
+        transport = gen_tcp,
+        owner = self(),
+        local_settings = h2_settings:default(),
+        peer_settings = h2_settings:default(),
+        encode_context = h2_hpack:new_context(),
+        decode_context = h2_hpack:new_context(),
+        streams = #{},
+        conn_window_size = 0,
+        recv_conn_window_size = 65535
+    },
+    Mk = fun(Id) -> #stream{id = Id, state = open, window_size = 65535,
+                            recv_window_size = 65535, send_buffer = <<"x">>} end,
+    S1 = put_stream(1, Mk(1), S0),
+    S2 = put_stream(3, Mk(3), S1),
+    S3 = put_stream(5, Mk(5), S2),
+    %% Enqueue 1, 3, 5, plus duplicate enqueue of 3 (must keep FIFO order & no dup).
+    Q1 = enqueue_send(1, maps:get(1, S3#state.streams), S3),
+    Q2 = enqueue_send(3, maps:get(3, Q1#state.streams), Q1),
+    Q3 = enqueue_send(5, maps:get(5, Q2#state.streams), Q2),
+    Q4 = enqueue_send(3, (maps:get(3, Q3#state.streams))#stream{send_buffer = <<"xy">>}, Q3),
+    assert_send_queue_invariant(Q4),
+    ?assertEqual([1, 3, 5], gb_trees:values(Q4#state.send_queue)),
+    %% Closing stream 3 immediately removes it from send_queue.
+    Q5 = close_stream(3, rst, Q4),
+    assert_send_queue_invariant(Q5),
+    ?assertEqual([1, 5], gb_trees:values(Q5#state.send_queue)),
+    %% Explicit dequeue of stream 1 leaves only [5].
+    {S1d, Q6a} = dequeue_send(maps:get(1, Q5#state.streams), Q5),
+    Q6 = Q6a#state{streams = maps:put(1, S1d, Q6a#state.streams)},
+    assert_send_queue_invariant(Q6),
+    ?assertEqual([5], gb_trees:values(Q6#state.send_queue)),
+    %% Closing stream 5 empties send_queue completely.
+    Q7 = close_stream(5, end_stream, Q6),
+    assert_send_queue_invariant(Q7),
+    ?assertEqual([], gb_trees:values(Q7#state.send_queue)).
+
+%% Verify exact wire-byte accounting for DATA frame chunking and HEADERS/CONTINUATION
+%% blocks used by response batch budgeting (?GATHER_MAX_BYTES).
+batch_wire_bytes_accounting_test_() ->
+    DataChecks =
+        [?_assertEqual(
+             iolist_size(data_frames(1, binary:copy(<<$a>>, Size), Mfs, End)),
+             data_frames_wire_bytes(Size, Mfs))
+         || Size <- [1, 100, 16383, 16384, 16385, 32740, 32741, 32768, 50000, 65535, 102400],
+            Mfs <- [16384, 32768],
+            End <- [false, true]],
+    HdrChecks =
+        [begin
+             HB = binary:copy(<<$h>>, Size),
+             {Io, WireBytes} = end_stream_header_block_iodata(3, HB, Mfs),
+             ?_assertEqual(iolist_size(Io), WireBytes)
+         end
+         || Size <- [1, 128, 16383, 16384, 16385, 32768, 40000],
+            Mfs <- [16384, 32768]],
+    [?_assertEqual(0, data_frames_wire_bytes(0, 16384))] ++ DataChecks ++ HdrChecks.
+
+%% Build a minimal server #state{} backed by h2_fault_transport for
+%% deterministic multi-write failure-path tests (SETTINGS ACK ok -> DATA fail,
+%% DATA ok -> deferred trailer fail, batch fail -> fallback reply).
+fault_test_state(FaultSock, ConnWindow) ->
+    #state{
+        mode = server,
+        socket = FaultSock,
+        transport = h2_fault_transport,
+        owner = self(),
+        local_settings = h2_settings:default(),
+        peer_settings = h2_settings:default(),
+        encode_context = h2_hpack:new_context(),
+        decode_context = h2_hpack:new_context(),
+        streams = #{},
+        conn_window_size = ConnWindow,
+        recv_conn_window_size = 65535,
+        preface_received = true,
+        settings_acked = true
+    }.
+
+drain_tag_replies(Tag) ->
+    drain_tag_replies(Tag, []).
+
+drain_tag_replies(Tag, Acc) ->
+    receive
+        {Tag, Reply} -> drain_tag_replies(Tag, [Reply | Acc])
+    after 20 ->
+        lists:reverse(Acc)
+    end.
+
+%% Distinguish (a) SETTINGS ACK failing before flush_send_buffers from
+%% (b) SETTINGS ACK succeeding followed by buffered DATA flush failing.
+%% In both cases parked waiters are settled with `{error, closed}' exactly once
+%% (zero duplicate replies, timers cancelled) and the connection stops.
+settings_ack_ok_then_buffered_data_write_fails_test() ->
+    %% (a) Write #1 (SETTINGS ACK) succeeds; write #2 (buffered DATA) fails.
+    FaultSock = h2_fault_transport:start([ok, {error, closed}]),
+    try
+        Tag1 = make_ref(),
+        Tag3 = make_ref(),
+        T1 = erlang:start_timer(5000, self(), send_timeout),
+        T3 = erlang:start_timer(5000, self(), send_timeout),
+        S0 = fault_test_state(FaultSock, 65535),
+        St1 = #stream{id = 1, state = half_closed_remote, window_size = 0,
+                      recv_window_size = 65535, send_buffer = <<"after-settings">>,
+                      pending_end_stream = true, response_seen_final = true,
+                      send_waiters = [{{self(), Tag1}, T1}]},
+        St3 = #stream{id = 3, state = open, window_size = 0,
+                      recv_window_size = 65535, send_buffer = <<"s3">>,
+                      pending_end_stream = false, response_seen_final = true,
+                      send_waiters = [{{self(), Tag3}, T3}]},
+        S1 = enqueue_send(1, St1, put_stream(1, St1, S0)),
+        S2 = enqueue_send(3, St3, put_stream(3, St3, S1)),
+        ?assertMatch({stop, {shutdown, {send_failed, closed}}, _},
+                     handle_frame(connected, h2_frame:settings([{4, 65535 * 2}]), S2)),
+        Writes = h2_fault_transport:writes(FaultSock),
+        ?assertEqual(2, length(Writes)),
+        [W1, W2] = Writes,
+        %% Write #1: SETTINGS ACK (len=0, type=4, flags=1, sid=0).
+        ?assertEqual(<<0:24, ?SETTINGS:8, ?FLAG_ACK:8, 0:1, 0:31>>, W1),
+        %% Write #2: buffered DATA for stream 1 (and stream 3 in batch).
+        <<_Len:24, ?DATA:8, _Flags:8, 0:1, 1:31, "after-settings", _/binary>> = W2,
+        %% Both parked waiters settled exactly once with {error, closed}, timers cancelled.
+        ?assertEqual([{error, closed}], drain_tag_replies(Tag1)),
+        ?assertEqual([{error, closed}], drain_tag_replies(Tag3)),
+        ?assertEqual(false, erlang:read_timer(T1)),
+        ?assertEqual(false, erlang:read_timer(T3))
+    after
+        h2_fault_transport:stop(FaultSock)
+    end,
+    %% (b) Write #1 (SETTINGS ACK) itself fails before reaching flush_send_buffers.
+    FaultSock2 = h2_fault_transport:start([{error, closed}]),
+    try
+        TagA = make_ref(),
+        TA = erlang:start_timer(5000, self(), send_timeout),
+        SA0 = fault_test_state(FaultSock2, 65535),
+        StA = #stream{id = 1, state = half_closed_remote, window_size = 0,
+                      recv_window_size = 65535, send_buffer = <<"x">>,
+                      pending_end_stream = true, response_seen_final = true,
+                      send_waiters = [{{self(), TagA}, TA}]},
+        SA1 = enqueue_send(1, StA, put_stream(1, StA, SA0)),
+        ?assertMatch({stop, {shutdown, {send_failed, closed}}, _},
+                     handle_frame(connected, h2_frame:settings([{4, 65535 * 2}]), SA1)),
+        ?assertEqual(1, length(h2_fault_transport:writes(FaultSock2))),
+        ?assertEqual([{error, closed}], drain_tag_replies(TagA)),
+        ?assertEqual(false, erlang:read_timer(TA))
+    after
+        h2_fault_transport:stop(FaultSock2)
+    end.
+
+%% Successful buffered DATA write followed by failed deferred trailer HEADERS
+%% write on BOTH the connection-level WINDOW_UPDATE batch path and the
+%% stream-level WINDOW_UPDATE single-stream path:
+%%   - The drained stream's blocking waiter (whose DATA DID write) gets `ok'
+%%     EXACTLY ONCE (never double-replied when the trailer write fails).
+%%   - Any still-parked waiter on another stream gets `{error, closed}' ONCE.
+%%   - The connection stops cleanly with `{shutdown, {send_failed, closed}}'.
+data_write_ok_then_deferred_trailer_write_fails_test() ->
+    lists:foreach(fun(WuStreamId) ->
+        FaultSock = h2_fault_transport:start([ok, {error, closed}]),
+        try
+            Tag1 = make_ref(),
+            Tag3 = make_ref(),
+            T1 = erlang:start_timer(5000, self(), send_timeout),
+            T3 = erlang:start_timer(5000, self(), send_timeout),
+            {ConnWin, S1Win} = case WuStreamId of
+                0 -> {0, 65535};
+                1 -> {65535, 0}
+            end,
+            S0 = fault_test_state(FaultSock, ConnWin),
+            St1 = #stream{id = 1, state = half_closed_remote, window_size = S1Win,
+                          recv_window_size = 65535, send_buffer = <<"body">>,
+                          pending_end_stream = false, response_seen_final = true,
+                          pending_trailers = [{<<"grpc-status">>, <<"0">>}],
+                          send_waiters = [{{self(), Tag1}, T1}]},
+            St3 = #stream{id = 3, state = open, window_size = 0,
+                          recv_window_size = 65535, send_buffer = <<"parked">>,
+                          pending_end_stream = false, response_seen_final = true,
+                          send_waiters = [{{self(), Tag3}, T3}]},
+            S1 = enqueue_send(1, St1, put_stream(1, St1, S0)),
+            S2 = enqueue_send(3, St3, put_stream(3, St3, S1)),
+            ?assertMatch({stop, {shutdown, {send_failed, closed}}, _},
+                         handle_frame(connected, h2_frame:window_update(WuStreamId, 65535), S2)),
+            Writes = h2_fault_transport:writes(FaultSock),
+            ?assertEqual(2, length(Writes)),
+            [W1, W2] = Writes,
+            %% Write #1: stream 1 DATA frame without END_STREAM.
+            ?assertEqual(<<4:24, ?DATA:8, 0:8, 0:1, 1:31, "body">>, W1),
+            %% Write #2: stream 1 trailer HEADERS frame with END_STREAM | END_HEADERS.
+            <<_Len:24, ?HEADERS:8, Flags:8, 0:1, 1:31, _/binary>> = W2,
+            ?assertEqual(?FLAG_END_STREAM bor ?FLAG_END_HEADERS, Flags),
+            %% Waiter 1 (DATA written ok) received `ok' once and NO duplicate error.
+            ?assertEqual([ok], drain_tag_replies(Tag1)),
+            %% Waiter 3 (unsent) received `{error, closed}' once.
+            ?assertEqual([{error, closed}], drain_tag_replies(Tag3)),
+            ?assertEqual(false, erlang:read_timer(T1)),
+            ?assertEqual(false, erlang:read_timer(T3))
+        after
+            h2_fault_transport:stop(FaultSock)
+        end
+    end, [0, 1]).
+
+%% Failed response batch followed by a fallback-requiring respond/5 call:
+%% the pending batch caller AND the fallback caller both get `{error, closed}'
+%% exactly once (never `need_fallback'), with only one transport write attempt.
+failed_response_batch_followed_by_fallback_test() ->
+    FaultSock = h2_fault_transport:start([{error, closed}]),
+    try
+        S0 = fault_test_state(FaultSock, 65535 * 4),
+        St1 = #stream{id = 1, state = half_closed_remote, window_size = 65535,
+                      recv_window_size = 65535, request_method = <<"GET">>},
+        St3 = #stream{id = 3, state = half_closed_remote, window_size = 65535,
+                      recv_window_size = 65535, request_method = <<"GET">>},
+        S1 = put_stream(3, St3, put_stream(1, St1, S0)),
+        From1 = {self(), make_ref()},
+        From3 = {self(), make_ref()},
+        %% Stage S1 into out_batch (does not write yet).
+        {keep_state, S2} = handle_respond(From1, 1, 200, [], <<"ok1">>, S1),
+        ?assertEqual(1, S2#state.out_batch_count),
+        ?assertEqual([], h2_fault_transport:writes(FaultSock)),
+        %% Follow with an oversized header block (> peer_max_frame_size) on S3
+        %% (triggers need_fallback + flush of S1's failing batch).
+        BigHdr = [{<<"x-big">>, binary:copy(<<$h>>, 30000)}],
+        {stop_and_reply, {shutdown, {send_failed, closed}}, Replies, _S3} =
+            handle_respond(From3, 3, 200, BigHdr, <<"body">>, S2),
+        ?assertEqual([{reply, From1, {error, closed}},
+                      {reply, From3, {error, closed}}], Replies),
+        ?assertEqual(1, length(h2_fault_transport:writes(FaultSock)))
+    after
+        h2_fault_transport:stop(FaultSock),
+        receive flush_out_batch -> ok after 0 -> ok end
+    end.
+
+%% Issue 2(a): Two fully drained streams in ONE successful DATA batch (under
+%% both SETTINGS window growth and connection-level WINDOW_UPDATE), followed by
+%% the first stream's deferred trailer write failing. BOTH drained DATA waiters
+%% MUST settle `ok' exactly once (neither may receive `{error, closed}').
+two_drained_streams_first_trailer_fails_test() ->
+    lists:foreach(fun(Trigger) ->
+        Outcomes = case Trigger of
+            settings -> [ok, ok, {error, closed}];
+            conn_wu  -> [ok, {error, closed}]
+        end,
+        FaultSock = h2_fault_transport:start(Outcomes),
+        try
+            Tag1 = make_ref(), Tag3 = make_ref(),
+            T1 = erlang:start_timer(5000, self(), send_timeout),
+            T3 = erlang:start_timer(5000, self(), send_timeout),
+            {ConnWin, StreamWin, Frame} = case Trigger of
+                settings -> {65535, 0, h2_frame:settings([{4, 65535 * 2}])};
+                conn_wu  -> {0, 65535, h2_frame:window_update(0, 65535)}
+            end,
+            S0 = fault_test_state(FaultSock, ConnWin),
+            St1 = #stream{id = 1, state = half_closed_remote, window_size = StreamWin,
+                          recv_window_size = 65535, send_buffer = <<"d1">>,
+                          pending_end_stream = false, response_seen_final = true,
+                          pending_trailers = [{<<"grpc-status">>, <<"0">>}],
+                          send_waiters = [{{self(), Tag1}, T1}]},
+            St3 = #stream{id = 3, state = half_closed_remote, window_size = StreamWin,
+                          recv_window_size = 65535, send_buffer = <<"d3">>,
+                          pending_end_stream = true, response_seen_final = true,
+                          send_waiters = [{{self(), Tag3}, T3}]},
+            S1 = enqueue_send(1, St1, put_stream(1, St1, S0)),
+            S2 = enqueue_send(3, St3, put_stream(3, St3, S1)),
+            ?assertMatch({stop, {shutdown, {send_failed, closed}}, _},
+                         handle_frame(connected, Frame, S2)),
+            Writes = h2_fault_transport:writes(FaultSock),
+            {DataWrite, TrWrite} = case Trigger of
+                settings ->
+                    [AckW, DW, TW] = Writes,
+                    ?assertEqual(<<0:24, ?SETTINGS:8, ?FLAG_ACK:8, 0:1, 0:31>>, AckW),
+                    {DW, TW};
+                conn_wu ->
+                    [DW, TW] = Writes,
+                    {DW, TW}
+            end,
+            %% One coalesced DATA batch carrying stream 1 DATA + stream 3 DATA(FIN).
+            ?assertEqual(<<2:24, ?DATA:8, 0:8, 0:1, 1:31, "d1",
+                           2:24, ?DATA:8, ?FLAG_END_STREAM:8, 0:1, 3:31, "d3">>,
+                         DataWrite),
+            %% Next write attempted: stream 1 trailer HEADERS(END_STREAM|END_HEADERS).
+            <<_Len:24, ?HEADERS:8, TFlags:8, 0:1, 1:31, _/binary>> = TrWrite,
+            ?assertEqual(?FLAG_END_STREAM bor ?FLAG_END_HEADERS, TFlags),
+            %% BOTH drained DATA waiters settled `ok' exactly once.
+            ?assertEqual([ok], drain_tag_replies(Tag1)),
+            ?assertEqual([ok], drain_tag_replies(Tag3)),
+            ?assertEqual(false, erlang:read_timer(T1)),
+            ?assertEqual(false, erlang:read_timer(T3))
+        after
+            h2_fault_transport:stop(FaultSock)
+        end
+    end, [settings, conn_wu]).
+
+%% Issue 2(b): Two fully drained streams + a third partially buffered stream
+%% in one successful DATA batch followed by stream 1's trailer failure.
+%% Streams 1 & 3 settle `ok' once; stream 5 (still buffered) fails once.
+two_drained_plus_third_partial_stream_trailer_fails_test() ->
+    FaultSock = h2_fault_transport:start([ok, {error, closed}]),
+    try
+        Tag1 = make_ref(), Tag3 = make_ref(), Tag5 = make_ref(),
+        T1 = erlang:start_timer(5000, self(), send_timeout),
+        T3 = erlang:start_timer(5000, self(), send_timeout),
+        T5 = erlang:start_timer(5000, self(), send_timeout),
+        S0 = fault_test_state(FaultSock, 0),
+        St1 = #stream{id = 1, state = half_closed_remote, window_size = 65535,
+                      recv_window_size = 65535, send_buffer = <<"d1">>,
+                      pending_end_stream = false, response_seen_final = true,
+                      pending_trailers = [{<<"grpc-status">>, <<"0">>}],
+                      send_waiters = [{{self(), Tag1}, T1}]},
+        St3 = #stream{id = 3, state = half_closed_remote, window_size = 65535,
+                      recv_window_size = 65535, send_buffer = <<"d3">>,
+                      pending_end_stream = true, response_seen_final = true,
+                      send_waiters = [{{self(), Tag3}, T3}]},
+        St5 = #stream{id = 5, state = open, window_size = 4,
+                      recv_window_size = 65535, send_buffer = <<"abcdefgh">>,
+                      pending_end_stream = true, response_seen_final = true,
+                      send_waiters = [{{self(), Tag5}, T5}]},
+        S1 = enqueue_send(1, St1, put_stream(1, St1, S0)),
+        S2 = enqueue_send(3, St3, put_stream(3, St3, S1)),
+        S3 = enqueue_send(5, St5, put_stream(5, St5, S2)),
+        ?assertMatch({stop, {shutdown, {send_failed, closed}}, _},
+                     handle_frame(connected, h2_frame:window_update(0, 65535), S3)),
+        [DataWrite, TrWrite] = h2_fault_transport:writes(FaultSock),
+        ?assertEqual(<<2:24, ?DATA:8, 0:8, 0:1, 1:31, "d1",
+                       2:24, ?DATA:8, ?FLAG_END_STREAM:8, 0:1, 3:31, "d3",
+                       4:24, ?DATA:8, 0:8, 0:1, 5:31, "abcd">>,
+                     DataWrite),
+        <<_Len:24, ?HEADERS:8, TFlags:8, 0:1, 1:31, _/binary>> = TrWrite,
+        ?assertEqual(?FLAG_END_STREAM bor ?FLAG_END_HEADERS, TFlags),
+        ?assertEqual([ok], drain_tag_replies(Tag1)),
+        ?assertEqual([ok], drain_tag_replies(Tag3)),
+        ?assertEqual([{error, closed}], drain_tag_replies(Tag5)),
+        ?assertEqual(false, erlang:read_timer(T1)),
+        ?assertEqual(false, erlang:read_timer(T3)),
+        ?assertEqual(false, erlang:read_timer(T5))
+    after
+        h2_fault_transport:stop(FaultSock)
+    end.
+
+%% Issue 2(c): Reversed stream enqueue order ([3, 1]) where stream 3 has
+%% deferred trailers that fail after the shared DATA batch succeeds.
+reversed_stream_order_drained_and_trailer_fails_test() ->
+    FaultSock = h2_fault_transport:start([ok, {error, closed}]),
+    try
+        Tag1 = make_ref(), Tag3 = make_ref(),
+        T1 = erlang:start_timer(5000, self(), send_timeout),
+        T3 = erlang:start_timer(5000, self(), send_timeout),
+        S0 = fault_test_state(FaultSock, 0),
+        St3 = #stream{id = 3, state = half_closed_remote, window_size = 65535,
+                      recv_window_size = 65535, send_buffer = <<"s3">>,
+                      pending_end_stream = false, response_seen_final = true,
+                      pending_trailers = [{<<"x-ord">>, <<"first">>}],
+                      send_waiters = [{{self(), Tag3}, T3}]},
+        St1 = #stream{id = 1, state = half_closed_remote, window_size = 65535,
+                      recv_window_size = 65535, send_buffer = <<"s1">>,
+                      pending_end_stream = true, response_seen_final = true,
+                      send_waiters = [{{self(), Tag1}, T1}]},
+        S1 = enqueue_send(3, St3, put_stream(3, St3, S0)),
+        S2 = enqueue_send(1, St1, put_stream(1, St1, S1)),
+        ?assertMatch({stop, {shutdown, {send_failed, closed}}, _},
+                     handle_frame(connected, h2_frame:window_update(0, 65535), S2)),
+        [DataWrite, TrWrite] = h2_fault_transport:writes(FaultSock),
+        ?assertEqual(<<2:24, ?DATA:8, 0:8, 0:1, 3:31, "s3",
+                       2:24, ?DATA:8, ?FLAG_END_STREAM:8, 0:1, 1:31, "s1">>,
+                     DataWrite),
+        <<_Len:24, ?HEADERS:8, TFlags:8, 0:1, 3:31, _/binary>> = TrWrite,
+        ?assertEqual(?FLAG_END_STREAM bor ?FLAG_END_HEADERS, TFlags),
+        ?assertEqual([ok], drain_tag_replies(Tag3)),
+        ?assertEqual([ok], drain_tag_replies(Tag1)),
+        ?assertEqual(false, erlang:read_timer(T3)),
+        ?assertEqual(false, erlang:read_timer(T1))
+    after
+        h2_fault_transport:stop(FaultSock)
+    end.
+
+%% Issue 2(d): Multiple deferred trailers where the first trailer succeeds and
+%% the second trailer fails; verifies HPACK ordering, exact wire frames, and
+%% per-waiter settlement (drained streams ok, still-blocked stream fails).
+multiple_deferred_trailers_later_trailer_fails_test() ->
+    FaultSock = h2_fault_transport:start([ok, ok, {error, closed}]),
+    try
+        Tag1 = make_ref(), Tag3 = make_ref(), Tag5 = make_ref(),
+        T1 = erlang:start_timer(5000, self(), send_timeout),
+        T3 = erlang:start_timer(5000, self(), send_timeout),
+        T5 = erlang:start_timer(5000, self(), send_timeout),
+        S0 = fault_test_state(FaultSock, 0),
+        St1 = #stream{id = 1, state = half_closed_remote, window_size = 65535,
+                      recv_window_size = 65535, send_buffer = <<"a1">>,
+                      pending_end_stream = false, response_seen_final = true,
+                      pending_trailers = [{<<"x-tr">>, <<"one">>}],
+                      send_waiters = [{{self(), Tag1}, T1}]},
+        St3 = #stream{id = 3, state = half_closed_remote, window_size = 65535,
+                      recv_window_size = 65535, send_buffer = <<"a3">>,
+                      pending_end_stream = false, response_seen_final = true,
+                      pending_trailers = [{<<"x-tr">>, <<"two">>}],
+                      send_waiters = [{{self(), Tag3}, T3}]},
+        St5 = #stream{id = 5, state = open, window_size = 0,
+                      recv_window_size = 65535, send_buffer = <<"blocked">>,
+                      pending_end_stream = true, response_seen_final = true,
+                      send_waiters = [{{self(), Tag5}, T5}]},
+        S1 = enqueue_send(1, St1, put_stream(1, St1, S0)),
+        S2 = enqueue_send(3, St3, put_stream(3, St3, S1)),
+        S3 = enqueue_send(5, St5, put_stream(5, St5, S2)),
+        ?assertMatch({stop, {shutdown, {send_failed, closed}}, _},
+                     handle_frame(connected, h2_frame:window_update(0, 65535), S3)),
+        [DataWrite, Tr1Write, Tr3Write] = h2_fault_transport:writes(FaultSock),
+        ?assertEqual(<<2:24, ?DATA:8, 0:8, 0:1, 1:31, "a1",
+                       2:24, ?DATA:8, 0:8, 0:1, 3:31, "a3">>,
+                     DataWrite),
+        <<L1:24, ?HEADERS:8, F1:8, 0:1, 1:31, HB1:L1/binary>> = Tr1Write,
+        <<L3:24, ?HEADERS:8, F3:8, 0:1, 3:31, HB3:L3/binary>> = Tr3Write,
+        ?assertEqual(?FLAG_END_STREAM bor ?FLAG_END_HEADERS, F1),
+        ?assertEqual(?FLAG_END_STREAM bor ?FLAG_END_HEADERS, F3),
+        %% Decode both trailer blocks in order with one HPACK decoder.
+        Dec0 = h2_hpack:new_context(),
+        {ok, H1, Dec1} = h2_hpack:decode(HB1, Dec0),
+        {ok, H3, _Dec2} = h2_hpack:decode(HB3, Dec1),
+        ?assertEqual([{<<"x-tr">>, <<"one">>}], H1),
+        ?assertEqual([{<<"x-tr">>, <<"two">>}], H3),
+        ?assertEqual([ok], drain_tag_replies(Tag1)),
+        ?assertEqual([ok], drain_tag_replies(Tag3)),
+        ?assertEqual([{error, closed}], drain_tag_replies(Tag5)),
+        ?assertEqual(false, erlang:read_timer(T1)),
+        ?assertEqual(false, erlang:read_timer(T3)),
+        ?assertEqual(false, erlang:read_timer(T5))
+    after
+        h2_fault_transport:stop(FaultSock)
+    end.
+
+%% Issue 2(e): Successful multi-stream DATA batch + multiple deferred trailers
+%% on BOTH connection-level WINDOW_UPDATE and SETTINGS window growth paths.
+settings_and_conn_wu_multi_trailer_healthy_test() ->
+    lists:foreach(fun(Trigger) ->
+        FaultSock = h2_fault_transport:start([]),
+        try
+            Tag1 = make_ref(), Tag3 = make_ref(), Tag5 = make_ref(),
+            T1 = erlang:start_timer(5000, self(), send_timeout),
+            T3 = erlang:start_timer(5000, self(), send_timeout),
+            T5 = erlang:start_timer(5000, self(), send_timeout),
+            {ConnWin, StreamWin, Frame} = case Trigger of
+                settings -> {65535, 0, h2_frame:settings([{4, 65535 * 2}])};
+                conn_wu  -> {0, 65535, h2_frame:window_update(0, 65535)}
+            end,
+            S0 = fault_test_state(FaultSock, ConnWin),
+            St1 = #stream{id = 1, state = half_closed_remote, window_size = StreamWin,
+                          recv_window_size = 65535, send_buffer = <<"d1">>,
+                          pending_end_stream = false, response_seen_final = true,
+                          pending_trailers = [{<<"x-s">>, <<"1">>}],
+                          send_waiters = [{{self(), Tag1}, T1}]},
+            St3 = #stream{id = 3, state = half_closed_remote, window_size = StreamWin,
+                          recv_window_size = 65535, send_buffer = <<"d3">>,
+                          pending_end_stream = false, response_seen_final = true,
+                          pending_trailers = [{<<"x-s">>, <<"3">>}],
+                          send_waiters = [{{self(), Tag3}, T3}]},
+            St5 = #stream{id = 5, state = half_closed_remote, window_size = StreamWin,
+                          recv_window_size = 65535, send_buffer = <<"d5">>,
+                          pending_end_stream = true, response_seen_final = true,
+                          send_waiters = [{{self(), Tag5}, T5}]},
+            S1 = enqueue_send(1, St1, put_stream(1, St1, S0)),
+            S2 = enqueue_send(3, St3, put_stream(3, St3, S1)),
+            S3 = enqueue_send(5, St5, put_stream(5, St5, S2)),
+            {ok, connected, SOut} = handle_frame(connected, Frame, S3),
+            Writes = h2_fault_transport:writes(FaultSock),
+            {DataWrite, Tr1Write, Tr3Write} = case Trigger of
+                settings ->
+                    [AckW, DW, TW1, TW3] = Writes,
+                    ?assertEqual(<<0:24, ?SETTINGS:8, ?FLAG_ACK:8, 0:1, 0:31>>, AckW),
+                    {DW, TW1, TW3};
+                conn_wu ->
+                    [DW, TW1, TW3] = Writes,
+                    {DW, TW1, TW3}
+            end,
+            ?assertEqual(<<2:24, ?DATA:8, 0:8, 0:1, 1:31, "d1",
+                           2:24, ?DATA:8, 0:8, 0:1, 3:31, "d3",
+                           2:24, ?DATA:8, ?FLAG_END_STREAM:8, 0:1, 5:31, "d5">>,
+                         DataWrite),
+            <<L1:24, ?HEADERS:8, F1:8, 0:1, 1:31, HB1:L1/binary>> = Tr1Write,
+            <<L3:24, ?HEADERS:8, F3:8, 0:1, 3:31, HB3:L3/binary>> = Tr3Write,
+            ?assertEqual(?FLAG_END_STREAM bor ?FLAG_END_HEADERS, F1),
+            ?assertEqual(?FLAG_END_STREAM bor ?FLAG_END_HEADERS, F3),
+            Dec0 = h2_hpack:new_context(),
+            {ok, H1, Dec1} = h2_hpack:decode(HB1, Dec0),
+            {ok, H3, _} = h2_hpack:decode(HB3, Dec1),
+            ?assertEqual([{<<"x-s">>, <<"1">>}], H1),
+            ?assertEqual([{<<"x-s">>, <<"3">>}], H3),
+            ?assertEqual([ok], drain_tag_replies(Tag1)),
+            ?assertEqual([ok], drain_tag_replies(Tag3)),
+            ?assertEqual([ok], drain_tag_replies(Tag5)),
+            assert_send_queue_invariant(SOut),
+            ?assertEqual([], gb_trees:values(SOut#state.send_queue)),
+            ?assertEqual(0, SOut#state.active_stream_count),
+            ?assertEqual(0, SOut#state.peer_active_stream_count)
+        after
+            h2_fault_transport:stop(FaultSock)
+        end
+    end, [settings, conn_wu]).
+
+%% Handler-crash recovery: checked RST_STREAM(INTERNAL_ERROR) write for both
+%% reset branches (incomplete final response AND pre-headers with
+%% peer_max_header_list_size = 0 preventing 500). Covers:
+%%   - Transport failures (`timeout` and `closed`): stops connection via
+%%     send_failed/3, replies `{error, Reason}` to caller, settles unrelated
+%%     infinity-blocking waiter (and any waiter on the crashed stream) once with
+%%     `{error, Reason}`, never increments MadeYouReset `sent_rst_flood`.
+%%   - Successful controls (`ok`): closes crashed stream, decrements active
+%%     counts, keeps unrelated parked waiter intact, does not increment
+%%     `sent_rst_flood`.
+handler_crash_rst_write_failure_and_success_test() ->
+    ExpectedRst = <<4:24, ?RST_STREAM:8, 0:8, 0:1, 1:31, 2:32>>,
+    Branches = [incomplete_response, max_header_list_zero],
+    MkState = fun(FaultSock, Branch, Tag1, T1, Tag3) ->
+        S0 = fault_test_state(FaultSock, 65535),
+        S0a = case Branch of
+            incomplete_response -> S0;
+            max_header_list_zero -> S0#state{peer_max_header_list_size = 0}
+        end,
+        St1 = case Branch of
+            incomplete_response ->
+                #stream{id = 1, state = half_closed_remote, window_size = 0,
+                        recv_window_size = 65535, send_buffer = <<"partial">>,
+                        pending_end_stream = false, response_seen_final = true,
+                        send_waiters = [{{self(), Tag1}, T1}]};
+            max_header_list_zero ->
+                #stream{id = 1, state = half_closed_remote, window_size = 65535,
+                        recv_window_size = 65535, response_seen_final = false,
+                        request_method = <<"GET">>}
+        end,
+        %% Unrelated stream 3 with an infinity-blocking send_data waiter.
+        St3 = #stream{id = 3, state = open, window_size = 0,
+                      recv_window_size = 65535, send_buffer = <<"unrelated">>,
+                      pending_end_stream = false, response_seen_final = true,
+                      send_waiters = [{{self(), Tag3}, undefined}]},
+        S1 = case Branch of
+            incomplete_response -> enqueue_send(1, St1, put_stream(1, St1, S0a));
+            max_header_list_zero -> put_stream(1, St1, S0a)
+        end,
+        enqueue_send(3, St3, put_stream(3, St3, S1))
+    end,
+
+    %% (a) Failure cases: `{error, timeout}` and `{error, closed}` on both branches.
+    lists:foreach(fun({Branch, Reason}) ->
+        FaultSock = h2_fault_transport:start([{error, Reason}]),
+        try
+            Tag1 = make_ref(), Tag3 = make_ref(),
+            T1 = erlang:start_timer(5000, self(), send_timeout),
+            State = MkState(FaultSock, Branch, Tag1, T1, Tag3),
+            From = {self(), make_ref()},
+            {stop_and_reply, {shutdown, {send_failed, Reason}}, Replies, SOut} =
+                handle_handler_crash(From, 1, State),
+            ?assertEqual([{reply, From, {error, Reason}}], Replies),
+            ?assertEqual([ExpectedRst], h2_fault_transport:writes(FaultSock)),
+            %% Unrelated infinity-blocking waiter settled exactly once.
+            ?assertEqual([{error, Reason}], drain_tag_replies(Tag3)),
+            %% Crashed stream's waiter (if present) settled exactly once, timer cancelled.
+            case Branch of
+                incomplete_response ->
+                    ?assertEqual([{error, Reason}], drain_tag_replies(Tag1)),
+                    ?assertEqual(false, erlang:read_timer(T1));
+                max_header_list_zero ->
+                    _ = cancel_timer(T1),
+                    ?assertEqual([], drain_tag_replies(Tag1))
+            end,
+            %% Handler crashes MUST NOT count against MadeYouReset peer-abuse budget.
+            ?assertEqual({0, 0}, SOut#state.sent_rst_flood)
+        after
+            h2_fault_transport:stop(FaultSock)
+        end
+    end, [{B, R} || B <- Branches, R <- [timeout, closed]]),
+
+    %% (b) Successful controls: RST_STREAM write returns `ok` on both branches.
+    lists:foreach(fun(Branch) ->
+        FaultSock = h2_fault_transport:start([ok]),
+        try
+            Tag1 = make_ref(), Tag3 = make_ref(),
+            T1 = erlang:start_timer(5000, self(), send_timeout),
+            State = MkState(FaultSock, Branch, Tag1, T1, Tag3),
+            From = {self(), make_ref()},
+            {keep_state, SOut, Replies} = handle_handler_crash(From, 1, State),
+            ?assertEqual([{reply, From, ok}], Replies),
+            ?assertEqual([ExpectedRst], h2_fault_transport:writes(FaultSock)),
+            %% Stream 1 closed, concurrency slot released (2 -> 1), send_queue bounded.
+            ?assertMatch(#stream{state = closed, closed_reason = rst},
+                         maps:get(1, SOut#state.streams)),
+            ?assertEqual(1, SOut#state.active_stream_count),
+            ?assertEqual(1, SOut#state.peer_active_stream_count),
+            assert_send_queue_invariant(SOut),
+            ?assertEqual([3], gb_trees:values(SOut#state.send_queue)),
+            %% Stream 1 waiter (if present) got stream_reset once; stream 3 still parked.
+            case Branch of
+                incomplete_response ->
+                    ?assertEqual([{error, stream_reset}], drain_tag_replies(Tag1)),
+                    ?assertEqual(false, erlang:read_timer(T1));
+                max_header_list_zero ->
+                    _ = cancel_timer(T1),
+                    ?assertEqual([], drain_tag_replies(Tag1))
+            end,
+            ?assertEqual([], drain_tag_replies(Tag3)),
+            ?assertEqual({0, 0}, SOut#state.sent_rst_flood)
+        after
+            h2_fault_transport:stop(FaultSock)
+        end
+    end, Branches).
 -endif.

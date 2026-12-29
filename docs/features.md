@@ -14,17 +14,17 @@
 - SETTINGS negotiation: synchronous ACK timing, `SETTINGS_TIMEOUT`, validation of each parameter's legal range.
 - Graceful GOAWAY (§6.8): a warning GOAWAY (last stream id 2^31-1), then the real one after 100 ms. Streams at or below its last stream id run to completion and the connection closes when the last one ends, bounded by `goaway_timeout` (default 3000 ms; per call with `h2:goaway(Conn, #{timeout => Ms})`). Streams the peer opens above it are discarded: their header blocks are still decoded to keep HPACK in step and their DATA still counts against the connection window. A later GOAWAY never raises the last stream id. On a client GOAWAY the built-in server finishes the client's requests the same way.
 - CONTINUATION interleaving: only CONTINUATION frames on the same stream accepted between HEADERS and END_HEADERS; anything else is a `PROTOCOL_ERROR`.
-- Pseudo-header validation: required set per direction, order rule, lowercase header names, `:path` non-empty for non-CONNECT, `:authority` / `Host` consistency.
-- Field syntax: names restricted to RFC 7230 `tchar` (rejects SP/HTAB/colon in regular headers, DEL, non-ASCII); values reject NUL/CR/LF and leading/trailing SP/HTAB.
+- Pseudo-header validation: required set per direction, order rule, lowercase header names, `:path` non-empty for non-CONNECT, singleton `Host` (duplicate or conflicting `Host` fields rejected per RFC 9110 §5.2/§7.2 and RFC 9113 §8.3.1), and `:authority` / `Host` consistency.
+- Field syntax: names restricted to RFC 9110 §5.6.2 `tchar` (rejects SP/HTAB/colon in regular headers, DEL, non-ASCII); values reject NUL/CR/LF and leading/trailing SP/HTAB.
 - Connection-specific headers rejected (`Connection`, `Keep-Alive`, `Proxy-Connection`, `Transfer-Encoding`, `Upgrade`).
-- `Content-Length` enforcement (§8.1.1): mismatched duplicates, non-numeric/negative values, DATA overshoot or END_STREAM mismatch → stream `PROTOCOL_ERROR`.
+- `Content-Length` enforcement (RFC 9110 §8.6, RFC 9113 §8.1.1): strict `1*DIGIT` ASCII decimal syntax (signed values like `+1`/`-1`, empty values, whitespace, and non-digits rejected on both inbound and outbound requests and responses), mismatched duplicates rejected, DATA overshoot or END_STREAM mismatch → stream `PROTOCOL_ERROR`.
 - Responses with no content (HEAD, 204, 304; RFC 9110 §6.4.1). Server: the response is one HEADERS block (plus CONTINUATION) with END_STREAM. A body or trailers offered anyway are dropped and `respond/5`, `send_data` and `send_trailers` return `ok`; no flow-control window is charged. Client: DATA after such a response is rejected and never delivered (stream `PROTOCOL_ERROR` without END_STREAM on HEADERS, connection `STREAM_CLOSED` after it, §5.1).
 - `Content-Length` is removed from 1xx and 204 responses the server sends (RFC 9110 §8.6); kept on 304 and HEAD.
 - A request body still arriving after an early 204 is accepted.
 - Any stream h2 resets because of what the peer sent (malformed headers or trailers, a `Content-Length` mismatch, trailers on a CONNECT tunnel, a flow-control violation, a frame on a half-closed stream) is closed and delivers `{stream_reset, StreamId, ErrorCode}` once to the stream handler or owner, with the error code h2 sent (§5.4.2).
-- 1xx interim responses delivered as a distinct `informational` event; 101 rejected on both send and receive (§8.6). The server never ends the stream on a 1xx, even on HEAD; `respond/5` refuses 1xx (`{error, informational_status}`), a 1xx after the final response returns `{error, final_response_sent}`, and DATA or trailers after only a 1xx return `{error, no_final_response}`.
+- 1xx interim responses delivered as a distinct `informational` event; 101 rejected on both send and receive (§8.6). The server never ends the stream on a 1xx, even on HEAD; `respond/5` refuses 1xx (`{error, informational_status}`), a 1xx or second final response after a final response has already been sent on an open/half-closed stream returns `{error, final_response_sent}`, and DATA or trailers after only a 1xx return `{error, no_final_response}`.
 - `SETTINGS_MAX_HEADER_LIST_SIZE` enforced in both directions (outbound: `{error, header_list_too_large}`; inbound: stream `PROTOCOL_ERROR`).
-- Padded DATA: full padded payload counted against the flow-control window; post-reset DATA still consumes the connection window.
+- Padded DATA: full padded payload counted against the wire flow-control window (RFC 9113 §6.1, §6.9); post-reset DATA still consumes the connection window. In `manual` receive flow-control mode, discarded padding is accounted for internally separately from unconsumed application bytes so padding cannot permanently leak stream receive credit or deadlock a stream.
 - Oversized HEADERS blocks automatically split into HEADERS + CONTINUATION chain (§4.2).
 - Error codes per §7 plus per-type stream-id validation on receive.
 - CONNECT tunnel mode (§8.3): a 2xx response promotes the stream to a raw byte tunnel; `END_STREAM` is half-close, trailers rejected, CL/TE rejected.
@@ -75,7 +75,7 @@ h2:stop_server/1
 h2:server_port/1
 h2:serve_socket/2       %% serve a socket you accepted and handshook yourself
 h2:send_response/4,5    %% /5 takes #{report_peer_settings => true}
-h2:respond/5            %% combined headers+body fast path (one call, one write)
+h2:respond/5            %% combined headers+body fast path (coalesced & batched)
 
 %% Inspection
 h2:get_settings/1
@@ -104,7 +104,14 @@ See the README for usage snippets and `src/h2.erl` for full edoc.
 
 A client connection is not linked to its owner: it monitors the owner and reports every close, the server's included, with `{closed, Reason}`, never with an exit signal (see [Architecture](architecture.md)).
 
-All per-stream events (`response`, `informational`, `data`, `trailers`, `stream_reset`) are routed to the process registered via `h2:set_stream_handler/3,4` (or set at creation with `#{handler => Pid}`) if one is set; otherwise they fall back to the connection owner. Events that arrive before a handler registers are buffered and replayed in arrival order, never dropped. The connection-wide `goaway` and `closed` events are delivered to the owner and, additionally, to each stream handler so a per-stream process learns the connection is going away.
+All per-stream events (`response`, `informational`, `data`, `trailers`, `stream_reset`) are routed to the process registered via `h2:set_stream_handler/3,4` (or set at creation with `#{handler => Pid}`) if one is set; otherwise on a server with connection-wide `stream_handler => Pid` they go directly to `Pid`, on a server without one (or a client with `defer => true`) they are buffered and replayed in arrival order when `set_stream_handler/3,4` is called, and on a client without `defer => true` they fall back to the connection owner. `unset_stream_handler/2` clears a per-stream override so subsequent events revert to the connection-wide `stream_handler` (if set) or default routing. The connection-wide `goaway` and `closed` events are delivered to the owner, any connection-wide `stream_handler`, and every registered per-stream handler so call processes and embedder routers learn the connection is going away.
+
+### Server dispatch and transport options
+
+- **Dispatch mode (`handler_mode`):** `spawn` (default) spawns a process per request in the server connection owner loop; `inline` calls the handler directly in the owner loop without spawning an intermediate process (must not block, so request dispatch, `peer_settings`, and `goaway` handling on that connection do not stall).
+- **Handler metadata and callbacks:** 6-arity handlers (`fun/6` or `Mod:handle_request/6`, preferred over `Mod:handle_request/5`) receive cached `ConnInfo = #{peer := Peer, peercert := PeerCert}` read once at connection startup.
+- **Connection-wide receive defaults:** `flow_control => manual` enables manual receive flow control from byte 0 of every accepted stream; `stream_handler => Pid` sets a default per-stream event receiver (overridable per stream with `set_stream_handler/3,4`).
+- **`TCP_NODELAY`:** enabled by default on built-in TLS and cleartext server listeners (`ssl_opts => [{nodelay, false}]` overrides on TLS listeners; cleartext TCP listeners always enable `{nodelay, true}`; `serve_socket/2` leaves socket options to the caller).
 
 `peer_settings` is sent only with the `notify_peer_settings => true` connect option, after each peer SETTINGS frame is applied and acknowledged (the first one included). On the server, a handler module may export `handle_peer_settings(Conn, Settings)` to receive the same map.
 
@@ -120,8 +127,8 @@ The library satisfies the gRPC bidi contract over a single stream: both peers se
 
 - One stream, two directions: after `h2:request(Conn, Headers, #{handler => self(), end_stream => false})`, call `h2:send_data(Conn, Sid, Msg, false)` repeatedly and `h2:send_data(Conn, Sid, <<>>, true)` to half-close the send side; the receive side stays open for response DATA and trailers. The server mirrors this with `h2:send_response/4`, `h2:send_data/4` and `h2:send_trailers/3`.
 - Ownership: a call process registers its handler per stream; `h2:controlling_process/2` is not required per call, and an exiting call process does not take down the connection or sibling streams.
-- Receive backpressure: `#{flow_control => manual}` plus `h2:consume/3` gate WINDOW_UPDATE on consumer progress, bounding in-flight data to one window when streaming from an untrusted peer.
-- Send backpressure: `h2:send_data/5` with `#{block => Timeout}` blocks until the window opens (`ok`) or the deadline elapses (`{error, timeout}`); the default path returns `{error, send_buffer_full}` past the per-stream buffer cap.
+- Receive backpressure: `#{flow_control => manual}` (per stream or connection-wide on a server) plus `h2:consume/3` gate WINDOW_UPDATE on consumer progress, bounding in-flight application data to one window when streaming from an untrusted peer while accounting for discarded DATA padding internally.
+- Send backpressure: `h2:send_data/5` with `#{block => Timeout}` blocks until the buffered bytes are written to the transport (`ok` only after the write succeeds), the deadline elapses (`{error, timeout}`), or the stream/connection fails (`{error, Reason}`); the default path returns `{error, send_buffer_full}` past the 1 MiB per-stream buffer cap.
 - Cancel/teardown: `h2:cancel/2,3` emits RST_STREAM and the peer's handler receives `{stream_reset, Sid, Code}`; `goaway` and `closed` reach the handler too. Deadline/cancel map to RST_STREAM `CANCEL`; `grpc-status` rides in trailers.
 
 ## Intentionally out of scope

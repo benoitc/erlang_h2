@@ -2,6 +2,82 @@
 
 All notable changes to `h2` are documented here. This project follows [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Added
+
+- Server handlers can now accept a sixth argument with cached peer address and
+  client certificate information read once when the connection starts, avoiding
+  per-request lookups (module handlers prefer `handle_request/6` over
+  `handle_request/5`).
+- Servers now accept opt-in dispatch and receive options: `handler_mode => inline`
+  (runs the handler directly in the server connection owner loop without
+  spawning an extra process per request; inline handlers must not block),
+  connection-wide `flow_control => manual` from the first byte of each stream,
+  and a default `stream_handler => Pid` receiver (overridable per stream with
+  `h2:set_stream_handler/3,4`).
+
+### Changed
+
+- Built-in server listen sockets now enable `TCP_NODELAY` (`{nodelay, true}`) by
+  default on both TLS and cleartext listeners (overridable on TLS listeners via
+  `ssl_opts => [{nodelay, false}]`), paired with strict-FIFO outbound response
+  batching (bounded by 64 responses and a 64 KiB exact wire-byte budget) and
+  bounded flow-control batching across streams so both single-stream latency
+  and multiplexed throughput improve without reordering state-machine events.
+- Peer addresses are read once when a connection starts and served from cache,
+  returning `{error, closed}` once the connection is gone.
+- Header validation, large-response coalescing, and flow-control draining now
+  avoid redundant traversals and allocations, maintain a bounded FIFO outbound
+  send queue with no stale entries, and skip stream-level window updates for
+  streams whose peer has already ended sending.
+
+### Fixed
+
+- Outbound flush and response batches no longer close streams or report `ok` to
+  blocking `h2:send_data/5` callers before transport writes succeed. After a
+  coalesced DATA write succeeds, every drained stream's DATA transition,
+  closure, and blocking waiter `ok` reply is committed before any deferred
+  trailer write is attempted; on a transport write failure (including a failed
+  `SETTINGS` ACK, a failed buffered DATA flush after `SETTINGS` ACK, or a
+  failed deferred trailer write), the connection stops and settles only
+  remaining unsatisfied callers and parked waiters once with `{error, Reason}`.
+  A fallback-requiring `h2:respond/5` call queued behind a failing response
+  batch now receives `{error, Reason}` directly instead of retrying against the
+  stopping connection.
+- Committed buffered responses, pending `END_STREAM`, and deferred trailers can
+  no longer be modified or overwritten while waiting for flow-control credit:
+  handler crash recovery now runs atomically inside `h2_connection` (sending
+  `500` before final headers or after 1xx only, preserving already-committed
+  buffered `END_STREAM` or deferred trailers, and resetting incomplete
+  streaming/tunnel responses with `RST_STREAM(INTERNAL_ERROR)` to release the
+  stream slot without burning peer-abuse reset budgets), and subsequent
+  blocking or non-blocking `send_data` or `send_trailers` calls after a
+  committed buffered `END_STREAM` or queued trailers return
+  `{error, invalid_stream_state}`.
+- `h2:respond/5` now rejects non-empty bodies exceeding the 1 MiB per-stream
+  send buffer cap atomically with `{error, send_buffer_full}` before encoding
+  or writing headers, instead of emitting orphan `200` headers first; the
+  stream stays intact for chunked recovery via `h2:send_response/4` and
+  `h2:send_data/4,5` (no-content responses such as HEAD, 204, and 304 still
+  drop the body and succeed).
+- Closing, cancelling, or resetting a stream now clears deferred trailers and
+  guards deferred DATA/trailer drains against closed streams (RFC 9113 §5.1,
+  §6.4).
+- Sending a second final response on an open or half-closed stream is now
+  rejected with `{error, final_response_sent}` on both `h2:send_response/4,5`
+  and `h2:respond/5` without mutating pending body data, windows, or HPACK
+  state (RFC 9113 §8.1).
+- Manual receive flow control now accounts for discarded DATA frame padding
+  internally (RFC 9113 §6.1, §6.9) so padding cannot permanently leak stream
+  receive credit or deadlock padding-only streams while preserving backpressure
+  over unconsumed application bytes.
+- `Content-Length` now requires strict ASCII decimal digits (`1*DIGIT`,
+  RFC 9110 §8.6), rejecting signed values such as `+1` on both inbound and
+  outbound requests and responses while avoiding quadratic bignum conversion
+  costs on long digit strings, and duplicate or conflicting `Host` request
+  headers are now rejected (RFC 9110 §5.2, §7.2; RFC 9113 §8.3.1).
+
 ## [0.20.0] - 2026-12-13
 
 ### Added

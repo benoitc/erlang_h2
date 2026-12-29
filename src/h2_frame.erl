@@ -165,18 +165,20 @@ encode(#h2_frame{type = Type, flags = Flags, stream_id = StreamId, payload = Pay
     Length = byte_size(Payload),
     <<Length:24, Type:8, Flags:8, 0:1, StreamId:31, Payload/binary>>;
 
-encode({data, StreamId, Data, EndStream}) ->
-    Flags = flags([{?FLAG_END_STREAM, EndStream}]),
+encode({data, StreamId, Data, false}) ->
     Length = byte_size(Data),
-    <<Length:24, ?DATA:8, Flags:8, 0:1, StreamId:31, Data/binary>>;
+    <<Length:24, ?DATA:8, 0:8, 0:1, StreamId:31, Data/binary>>;
+encode({data, StreamId, Data, true}) ->
+    Length = byte_size(Data),
+    <<Length:24, ?DATA:8, ?FLAG_END_STREAM:8, 0:1, StreamId:31, Data/binary>>;
 
 encode({headers, StreamId, HeaderBlock, EndStream, EndHeaders}) ->
-    Flags = flags([{?FLAG_END_STREAM, EndStream}, {?FLAG_END_HEADERS, EndHeaders}]),
+    Flags = headers_flags(EndStream, EndHeaders),
     Length = byte_size(HeaderBlock),
     <<Length:24, ?HEADERS:8, Flags:8, 0:1, StreamId:31, HeaderBlock/binary>>;
 
 encode({headers, StreamId, HeaderBlock, EndStream, EndHeaders, {Exclusive, DependsOn, Weight}}) ->
-    Flags = flags([{?FLAG_END_STREAM, EndStream}, {?FLAG_END_HEADERS, EndHeaders}, {?FLAG_PRIORITY, true}]),
+    Flags = headers_flags(EndStream, EndHeaders) bor ?FLAG_PRIORITY,
     E = if Exclusive -> 1; true -> 0 end,
     Payload = <<E:1, DependsOn:31, (Weight - 1):8, HeaderBlock/binary>>,
     Length = byte_size(Payload),
@@ -199,7 +201,7 @@ encode({settings_ack}) ->
     <<0:24, ?SETTINGS:8, ?FLAG_ACK:8, 0:1, 0:31>>;
 
 encode({push_promise, StreamId, PromisedId, HeaderBlock, EndHeaders}) ->
-    Flags = flags([{?FLAG_END_HEADERS, EndHeaders}]),
+    Flags = end_headers_flag(EndHeaders),
     Payload = <<0:1, PromisedId:31, HeaderBlock/binary>>,
     Length = byte_size(Payload),
     <<Length:24, ?PUSH_PROMISE:8, Flags:8, 0:1, StreamId:31, Payload/binary>>;
@@ -219,21 +221,35 @@ encode({window_update, StreamId, Increment}) ->
     <<4:24, ?WINDOW_UPDATE:8, 0:8, 0:1, StreamId:31, 0:1, Increment:31>>;
 
 encode({continuation, StreamId, HeaderBlock, EndHeaders}) ->
-    Flags = flags([{?FLAG_END_HEADERS, EndHeaders}]),
+    Flags = end_headers_flag(EndHeaders),
     Length = byte_size(HeaderBlock),
     <<Length:24, ?CONTINUATION:8, Flags:8, 0:1, StreamId:31, HeaderBlock/binary>>.
 
-%% @doc Like encode/1 but returns iodata. For DATA frames the (possibly large)
-%% payload is emitted as a separate element rather than copied into a new binary,
-%% so the wire bytes are identical to encode/1 without the body copy. Other
-%% frame types fall back to encode/1.
+%% @doc Like encode/1 but returns iodata. For DATA and HEADERS frames the
+%% payload is emitted as a separate element rather than copied into a new
+%% binary, so the wire bytes are identical to encode/1 without the payload
+%% copy. Other frame types fall back to encode/1.
 -spec encode_iodata(frame_data()) -> iodata().
-encode_iodata({data, StreamId, Data, EndStream}) ->
-    Flags = flags([{?FLAG_END_STREAM, EndStream}]),
+encode_iodata({data, StreamId, Data, false}) ->
     Length = byte_size(Data),
-    [<<Length:24, ?DATA:8, Flags:8, 0:1, StreamId:31>>, Data];
+    [<<Length:24, ?DATA:8, 0:8, 0:1, StreamId:31>>, Data];
+encode_iodata({data, StreamId, Data, true}) ->
+    Length = byte_size(Data),
+    [<<Length:24, ?DATA:8, ?FLAG_END_STREAM:8, 0:1, StreamId:31>>, Data];
+encode_iodata({headers, StreamId, HeaderBlock, EndStream, EndHeaders}) ->
+    Flags = headers_flags(EndStream, EndHeaders),
+    Length = byte_size(HeaderBlock),
+    [<<Length:24, ?HEADERS:8, Flags:8, 0:1, StreamId:31>>, HeaderBlock];
 encode_iodata(Frame) ->
     encode(Frame).
+
+headers_flags(false, false) -> 0;
+headers_flags(true,  false) -> ?FLAG_END_STREAM;
+headers_flags(false, true)  -> ?FLAG_END_HEADERS;
+headers_flags(true,  true)  -> ?FLAG_END_STREAM bor ?FLAG_END_HEADERS.
+
+end_headers_flag(true)  -> ?FLAG_END_HEADERS;
+end_headers_flag(false) -> 0.
 
 encode_settings([], Acc) -> Acc;
 encode_settings([{Id, Value}|Rest], Acc) when is_integer(Id) ->

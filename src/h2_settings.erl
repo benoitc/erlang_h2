@@ -51,7 +51,19 @@ default() ->
 %% @doc Get a setting value.
 -spec get(atom(), settings()) -> term().
 get(Key, Settings) ->
-    maps:get(Key, Settings, maps:get(Key, default())).
+    case maps:find(Key, Settings) of
+        {ok, Value} -> Value;
+        error -> default_value(Key)
+    end.
+
+default_value(header_table_size)       -> ?DEFAULT_HEADER_TABLE_SIZE;
+default_value(enable_push)             -> ?DEFAULT_ENABLE_PUSH;
+default_value(max_concurrent_streams)  -> ?DEFAULT_MAX_CONCURRENT_STREAMS;
+default_value(initial_window_size)     -> ?DEFAULT_INITIAL_WINDOW_SIZE;
+default_value(max_frame_size)          -> ?DEFAULT_MAX_FRAME_SIZE;
+default_value(max_header_list_size)    -> ?DEFAULT_MAX_HEADER_LIST_SIZE;
+default_value(enable_connect_protocol) -> 0;
+default_value(Key)                     -> maps:get(Key, default()).
 
 %% @doc Set a setting value.
 -spec set(atom(), term(), settings()) -> settings().

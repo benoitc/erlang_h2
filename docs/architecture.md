@@ -22,14 +22,20 @@ Everything else talks to that process:
   `h2:controlling_process/2` moves the monitor to the new owner. A server
   connection stays linked to its owner loop.
 - A **stream handler** is a process registered for one stream with
-  `h2:set_stream_handler/3,4` or `#{handler => Pid}`. It receives that
-  stream's events instead of the owner.
-- A **request handler** is the function you give to `h2:start_server/2`. The
-  built-in server runs it in a new process for every request.
+  `h2:set_stream_handler/3,4` or `#{handler => Pid}`, or set connection-wide on
+  a server with `stream_handler => Pid`. It receives that stream's events
+  instead of buffering or falling back to the owner.
+- A **request handler** is the function (`fun/5`, `fun/6`) or module
+  (`handle_request/6`, preferred over `handle_request/5`) you give to
+  `h2:start_server/2,3` or `h2:serve_socket/2`. By default (`handler_mode => spawn`),
+  the server connection owner runs it in a new unlinked process for every
+  request. With `handler_mode => inline`, the owner loop invokes it directly
+  without spawning an intermediate process; inline handlers must not block the
+  owner loop (spawn your own worker for blocking or streaming work).
 
 Callers never touch the socket. They call `h2:send_response/4`,
-`h2:send_data/4` and so on, which are synchronous calls into the connection
-process.
+`h2:send_data/4`, `h2:respond/5` and so on, which are synchronous calls into
+the `h2_connection` process.
 
 ## Who owns what on the server
 
@@ -37,10 +43,19 @@ process.
 h2_sup
   └─ h2_listener          one per h2:start_server/2: owns the listen socket
        └─ acceptors       run the accept loop that lives in h2.erl
-            └─ connection owner     one per accepted socket (h2.erl)
-                 ├─ h2_connection   the state machine, owns the socket
-                 └─ request handler one process per request
+            └─ connection owner     one per accepted socket (h2.erl; returned by serve_socket/2)
+                 ├─ h2_connection   the state machine, owns the socket (passed to handlers as Conn)
+                 └─ request handler spawned per request (spawn) or called in the owner loop (inline)
 ```
+
+Keep the two per-connection processes distinct: `h2_connection` owns the socket
+and runs the HTTP/2 protocol state machine, while the **connection owner**
+(linked to `h2_connection`) caches `ConnInfo` once at startup, receives
+`{request, ...}`, `{peer_settings, ...}`, `{goaway, ...}`, and `{closed, ...}`,
+and dispatches request handlers. Under `handler_mode => inline`, blocking inside
+a handler stalls the connection owner loop (delaying later request dispatches,
+`peer_settings`, and graceful `goaway` responses), even though `h2_connection`
+is a separate process.
 
 The accept loop and the per-connection owner loop are in `h2.erl`, not in
 `h2_listener`. That is deliberate: `h2:serve_socket/2` is public and runs the
@@ -48,7 +63,10 @@ same owner loop in a process **you** own. You need it when you accept
 connections yourself, for example a listener that reads the ALPN result and
 hands the socket to HTTP/2 or HTTP/1.1. `h2_listener` only keeps the listen
 socket and the acceptors alive, so a short-lived caller of `start_server/2`
-does not take the listener down with it.
+does not take the listener down with it. Built-in listeners enable
+`{nodelay, true}` by default (overridable on TLS listeners via
+`ssl_opts => [{nodelay, false}]`); with `serve_socket/2` the caller owns the
+listen socket options.
 
 ## Connection states
 
@@ -99,19 +117,30 @@ differently depending on how the stream ended.
 ## Where an event goes
 
 Every per-stream event (`response`, `informational`, `data`, `trailers`,
-`stream_reset`) goes through one function, `dispatch_stream_event/3`:
+`stream_reset`) goes through one function, `dispatch_stream_event_inflight/4`
+(reached via `dispatch_stream_event/3` or `dispatch_data/5`):
 
-1. A stream handler is registered: it gets the event.
+1. A per-stream handler is registered (`set_stream_handler/3,4` or
+   `#{handler => Pid}`): it gets the event.
 2. The stream was created with `defer => true`: the event is buffered.
-3. Client connection, no handler: the owner gets the event.
-4. Server connection, no handler: the event is buffered.
+3. Client connection, no per-stream handler: the owner gets the event.
+4. Server connection, connection-wide `stream_handler => Pid` set: `Pid` gets
+   the event directly (no buffering, including the trailing
+   `{data, Sid, <<>>, true}` when a request HEADERS carries `END_STREAM`).
+   A per-stream `set_stream_handler/3,4` overrides it for that stream, and
+   `unset_stream_handler/2` reverts to it.
+5. Server connection, no handler: the event is buffered (including the trailing
+   empty `data` event for bodyless requests).
 
-Buffered events are replayed in order when a handler registers. This is why a
-server handler can call `set_stream_handler` after the request body has
-started to arrive and lose nothing.
+Buffered per-stream events (`response`, `informational`, `data`, `trailers`,
+`stream_reset`) are replayed in arrival order when a handler registers via
+`set_stream_handler/3,4`. This is why a server handler can register after the
+request body has started to arrive and lose nothing. `{request, ...}` is never
+buffered; it always goes to the server connection owner.
 
-`goaway` and `closed` are connection events. They go to the owner and to
-every stream handler.
+`goaway` and `closed` are connection events. They go to the owner, to any
+connection-wide `stream_handler`, and to every registered per-stream handler
+(deduplicated so no pid receives them twice).
 
 The event shapes match `quic_h3`, so code that handles protocol events can be
 shared between HTTP/2 and HTTP/3. Keep that in mind before you add or change
@@ -133,11 +162,31 @@ HTTP/2 has a window per stream and one per connection, in each direction.
 
 - **Receiving.** By default (`auto`) the connection sends WINDOW_UPDATE as
   soon as a window falls below half, so a peer can always send. With
-  `flow_control => manual` the stream window is refilled only when your code
-  calls `h2:consume/3`, which is how a slow consumer pushes back on the peer.
+  `flow_control => manual` (per stream, or connection-wide on a server from
+  byte 0) the stream window is refilled only when your code calls
+  `h2:consume/3`, which is how a slow consumer pushes back on the peer.
+  Discarded DATA frame padding (RFC 9113 §6.1, §6.9) is tracked separately from
+  unconsumed application bytes so padding cannot permanently leak stream
+  receive credit or deadlock padding-only streams, while unconsumed application
+  data stays strictly backpressured. No stream-level WINDOW_UPDATE is emitted
+  after the peer has ended the stream (`END_STREAM`).
 - **Sending.** Data that does not fit the peer's window is buffered on the
-  stream and flushed when WINDOW_UPDATE arrives. `h2:send_data/5` with
-  `#{block => Timeout}` makes the caller wait instead.
+  stream (up to `1 MiB` for non-blocking `h2:send_data/4`, which returns
+  `{error, send_buffer_full}` beyond that cap) and tracked in a bounded FIFO
+  `send_queue` (`gb_trees`, at most one entry per live stream, removed on drain
+  or stream closure). Connection-level `WINDOW_UPDATE` and
+  `SETTINGS_INITIAL_WINDOW_SIZE` increases drain queued streams in FIFO order,
+  coalescing ready DATA frames up to `1 MiB` per flush; stream-level
+  `WINDOW_UPDATE` drains that stream directly. `h2:send_data/5` with
+  `#{block => Timeout}` parks the caller until its buffered bytes are written
+  to the transport (`ok` only after the write succeeds), the timeout fires, or
+  the stream/connection fails. Consecutive compatible `h2:respond/5` calls
+  accumulate in a strict-FIFO outbound batch (capped at 64 responses and
+  64 KiB wire bytes counting every frame header) and flush before any
+  non-`respond` event or on a mailbox-tail flush message, preserving state-machine
+  and HPACK ordering without delaying single-stream responses. Transport write
+  failures stop the connection and fail all affected callers and parked waiters
+  consistently.
 
 A CONNECT stream becomes a **tunnel** only when its 2xx response is sent or
 received. From then on DATA is opaque bytes, body-length rules do not apply,

@@ -14,7 +14,7 @@ The file is cut into sections by banner comments. In order:
 
 | Section | What is there |
 | --- | --- |
-| API Functions | The exported calls, mostly a thin `gen_statem:call` or cast. `connection_info/1` and `peercert/1` go through `call_or_closed/2`, so a connection that is gone answers `{error, closed}`. `init/1` reads the options, and the TLS values those two calls return through `sock_connection_info/1` and `sock_peercert/1`, which `h2` also calls when given a socket. |
+| API Functions | The exported calls, mostly a thin `gen_statem:call` or cast. `peername/1`, `connection_info/1` and `peercert/1` go through `call_or_closed/2`, so a connection that is gone answers `{error, closed}`. `init/1` reads the options, and caches the peer address and TLS values those calls return through `sock_peername/1`, `sock_connection_info/1` and `sock_peercert/1`, which `h2` also calls when given a socket. |
 | State: preface, settings, connected, goaway_sent, goaway_received, closing | One function per connection state. They receive socket data, API calls and timers, and delegate. |
 | Data Handling | `handle_data/3` appends socket bytes to the buffer; `process_frames/2` decodes frames one at a time and enforces the reset budget. |
 | Frame Handling | `handle_frame/3`, one clause per frame type. |
@@ -63,15 +63,17 @@ written out in several places and the copies drifted apart.
 | `reset_stream/3` | reset a stream because of what the peer sent | the handler or owner is told once, RST_STREAM is sent and counted, the stream is closed |
 | `sent_rst/3` | send an RST_STREAM the peer caused, when `reset_stream/3` does not fit (the stream is unknown or already closed) | the reset counts against the MadeYouReset budget |
 | `send_rst_stream/3` | send an RST_STREAM the application asked for (`h2:cancel`), or a pre-admission REFUSED_STREAM | not counted: these are not abuse |
-| `dispatch_stream_event/3` | deliver any per-stream event | handler, buffer or owner is chosen in one place; buffered events are replayed in order |
+| `dispatch_stream_event/3`, `dispatch_stream_event_inflight/4` | deliver any per-stream event (`response`, `informational`, `data`, `trailers`, `stream_reset`) | per-stream handler, `defer` buffer, client owner, connection-wide `default_stream_handler`, or server buffer is chosen in one place; buffered events are replayed in order |
 | `put_stream/3` | store a stream record | the active-stream counters stay exact |
-| `close_stream/3` | close a stream | blocked senders are released, the close reason is remembered for late frames (`h2_closed_streams`), old records are evicted |
+| `enqueue_send/3`, `dequeue_send/2` | add or remove a stream in the bounded outbound `send_queue` (`gb_trees`) | at most one entry per live stream (`size =< active_stream_count`), zero duplicates, FIFO order |
+| `close_stream/3` | close a stream | `send_buffer`, `pending_end_stream`, and `pending_trailers` are cleared, the stream is dequeued from `send_queue`, blocked senders are released, the close reason is remembered for late frames (`h2_closed_streams`), old records are evicted |
 | `bump_flood_counter/2` | count a frame the peer can send cheaply | the per-second cap for that frame type |
 | `check_outbound/3` | check a header block before you send it (request, response or trailers) | it is validated first, then held to the peer's header list limit, and nothing is encoded if it is refused |
-| `send_failed/3` | end a call whose socket write failed | the caller gets the reason and the connection stops |
+| `send_failed/3`, `fail_all_send_waiters/2` | end a call or flush whose socket write failed | every affected caller and parked blocking `send_data/5` waiter gets `{error, Reason}` once (timers cancelled), never `ok`, and the connection stops |
+| `flush_out_batch/1`, `flush_out_batch_before_event/3` | flush staged `respond/5` responses | strict FIFO `gen_statem` event and HPACK ordering (no selective `receive`), bounded by 64 responses and 64 KiB exact wire bytes (oversized single responses flush immediately on their own), closing streams and replying `ok` only after `sock_send` succeeds |
 | `after_local_end/1`, `close_if_ended/3` | move a stream on after you sent END_STREAM | the same transition on every send path, and the stream is closed once both sides have ended |
 | `open_client_stream/6` | send the HEADERS of a new request | the stream is stored and its id taken only if the write succeeded |
-| `notify_owner/2` | send a connection event | one place that knows who the owner is |
+| `notify_owner/2`, `notify_all_handlers/2` | send a connection event | owner, connection-wide `default_stream_handler`, and per-stream handlers are notified without duplicates |
 
 If you find yourself writing `send_rst_stream` followed by `close_stream`,
 you want `reset_stream/3`.
@@ -104,6 +106,49 @@ costs nothing on the request path.
 - **`goaway_sent` and `goaway_received` are sticky.** Frame handlers return
   `connected` as the next state out of habit; `next_frame_state/2` keeps the
   connection where it is.
+- **Stage before writing, commit only after `sock_send == ok`.** Both the
+  outbound response batch (`out_batch_*`) and flow-control queue flush
+  (`flush_send_queue/8` + `commit_flush_batch/6` + `apply_flush_commits/2`)
+  build wire iodata purely first. After a coalesced DATA batch write succeeds,
+  `apply_flush_commits/2` runs in two phases: Phase 1 commits every successful
+  DATA transition, window update, stream closure, and drained blocking-waiter
+  `ok` reply; Phase 2 then emits deferred trailer `HEADERS` in commit order.
+  Transport errors terminate the connection, fail only remaining unsatisfied
+  callers and waiters once, and return `{error, Reason}` rather than
+  `need_fallback` to a following fallback-requiring `respond/5`.
+- **Committed buffered END_STREAM and trailers are immutable.** Once
+  `pending_end_stream = true` or `pending_trailers =/= undefined` is set on a
+  buffered stream, further `send_data` (blocking or non-blocking) and
+  `send_trailers` calls return `{error, invalid_stream_state}` so a buffered
+  response cannot be modified, un-terminated, or have its trailers replaced.
+- **Atomic handler-crash recovery (`handler_crash/2`).** On an unhandled server
+  handler exception, `run_handler/8` in `h2.erl` makes one atomic call into
+  `h2_connection`: sends `500` if no final response was sent yet (including
+  after 1xx only), preserves any already-committed complete response (including
+  buffered `pending_end_stream` or deferred trailers), resets an incomplete
+  response whose final headers were already sent (or when `500` cannot fit the
+  peer's header list limit) with a checked `RST_STREAM(INTERNAL_ERROR)` write
+  (closing the stream and releasing its concurrency slot on success without
+  counting against MadeYouReset peer-abuse budgets, or stopping through
+  `send_failed/3` on transport error), and ignores already-closed streams.
+- **Never bypass the `gen_statem` mailbox.** Outbound response batching
+  accumulates consecutive compatible `{respond, ...}` calls in `#state.out_batch_*`
+  and flushes before any other event via `{next_event, EventType, Event}` (or
+  on a mailbox-tail `flush_out_batch` message). Do not add a selective
+  `receive` inside a callback: it would overtake interim responses,
+  cancellations, `SETTINGS`, `RST_STREAM`, or `GOAWAY` frames.
+- **Bounded `send_queue` invariant.** `send_queue` is a `gb_trees` keyed by a
+  monotonic sequence number and mirrored by `#stream.send_queue_key`. Every
+  drain-to-empty or `close_stream/3` must call `dequeue_send/2`, keeping
+  `gb_trees:size(send_queue) =< active_stream_count` with no duplicates or dead
+  stream IDs.
+- **Manual receive flow control and padding.** In `manual` mode, `#stream.unacked`
+  counts only delivered application bytes while `#stream.unacked_padding`
+  tracks discarded DATA padding (RFC 9113 §6.1, §6.9). `handle_consume/4`
+  piggybacks `unacked_padding`, and `maybe_send_window_update/4` replenishes
+  only `unacked_padding` if padding alone reaches threshold or empties the
+  stream window; both are cleared cleanly on `manual -> auto` handoff and on
+  remote `END_STREAM`.
 
 ## Tests
 

@@ -138,10 +138,15 @@ ok = h2:stop_server(Server).
 ```
 
 For the common headers-plus-body response, `h2:respond/5` sends both in a single
-call and a single socket write (HEADERS coalesced with DATA), instead of the two
-round-trips of `send_response/4` + `send_data/4`. It falls back to the granular
-path automatically when the response cannot be coalesced (oversized headers or
-body, CONNECT tunnels):
+call, coalescing HEADERS with flow-control-ready DATA frames (and batching
+consecutive compatible responses when several arrive together), instead of the
+two round-trips of `send_response/4` + `send_data/4`. It falls back to the
+granular path automatically for oversized header blocks (CONTINUATION frames)
+and CONNECT tunnels. Non-empty bodies larger than 1 MiB are rejected atomically
+with `{error, send_buffer_full}` before encoding or writing any headers (no
+orphan `200` headers are sent and the stream remains open so the handler can
+stream chunks via `send_response/4` + `send_data/4,5`; no-content responses
+such as HEAD, 204, and 304 still drop the body and succeed):
 
 ```erlang
 Handler = fun(Conn, StreamId, <<"GET">>, <<"/">>, _Headers) ->
@@ -166,7 +171,7 @@ Handler = fun(Conn, StreamId, _Method, _Path, _Headers) ->
 end.
 ```
 
-A 1xx after the final response returns `{error, final_response_sent}`, and `send_data` or `send_trailers` after only a 1xx returns `{error, no_final_response}`.
+A 1xx after the final response returns `{error, final_response_sent}`, a second final response on an open or half-closed stream also returns `{error, final_response_sent}`, and `send_data` or `send_trailers` after only a 1xx returns `{error, no_final_response}`.
 
 Options to `h2:start_server/2,3`:
 
@@ -174,7 +179,12 @@ Options to `h2:start_server/2,3`:
 #{cert                    := binary() | string(),
   key                     := binary() | string(),
   cacerts                 => [binary()],
-  handler                 := fun((Conn, StreamId, Method, Path, Headers) -> any()),
+  handler                 := fun((Conn, StreamId, Method, Path, Headers) -> any())
+                           | fun((Conn, StreamId, Method, Path, Headers, ConnInfo) -> any())
+                           | module(),
+  handler_mode            => spawn | inline,      %% default: spawn
+  flow_control            => auto | manual,       %% default: auto (connection-wide)
+  stream_handler          => pid(),               %% default stream-event receiver
   settings                => h2_settings:settings(),
   acceptors               => pos_integer(),       %% default: schedulers
   backlog                 => pos_integer(),       %% listen queue, default: 1024
@@ -183,7 +193,44 @@ Options to `h2:start_server/2,3`:
   enable_connect_protocol => boolean()}           %% RFC 8441, default: false
 ```
 
-A module handler (`handler => {Mod, Args}`) is also supported; `Mod:handle_request/5` receives the same arguments.
+Each accepted connection has two processes: the **server connection owner loop**
+(in `h2.erl`, and the process returned by `h2:serve_socket/2`) and the linked
+**`h2_connection`** `gen_statem` that owns the socket. Handlers receive the
+`h2_connection` pid as `Conn`.
+
+- **6-arity handlers and module callback selection:** a 6-arity handler (`fun/6`
+  or `Mod:handle_request/6`) receives `ConnInfo = #{peer := Peer, peercert := PeerCert}`
+  read once from `h2_connection`'s startup cache before the socket is activated,
+  avoiding per-request `h2:peername/1` and `h2:peercert/1` calls. When `handler`
+  is a module atom, `h2` checks once per connection whether
+  `Mod:handle_request/6` is exported and calls it in preference to
+  `Mod:handle_request/5`.
+- **Spawned vs inline dispatch (`handler_mode`):** by default (`spawn`), the
+  server connection owner loop spawns an unlinked process per request. With
+  `handler_mode => inline`, the owner loop invokes the handler directly without
+  spawning an extra process (intended for embedders that spawn their own worker
+  immediately). Because an inline handler runs inside the owner loop, it must
+  not block on I/O, slow computation, stream `{data, ...}` receives, or
+  blocking `h2:send_data/5`: blocking stalls request dispatch,
+  `peer_settings`, and `goaway` handling for that connection.
+- **Default `stream_handler` and per-stream overrides:** setting
+  `stream_handler => Pid` routes per-stream events (`data`, `trailers`,
+  `stream_reset`, including the trailing `{data, Sid, <<>>, true}` for bodyless
+  requests) directly to `Pid` without a per-request `set_stream_handler/3,4`
+  call, and delivers connection-wide `goaway` and `closed` events to `Pid`.
+  Calling `h2:set_stream_handler/3,4` overrides it for that stream;
+  `h2:unset_stream_handler/2` reverts that stream to the default. Without a
+  default `stream_handler`, per-stream events on the server are buffered until
+  `set_stream_handler/3,4` replays them in arrival order.
+- **Connection-wide manual flow control:** `flow_control => manual` applies
+  manual receive flow control from the first byte of every accepted stream
+  (overridable per stream via `set_stream_handler/4`).
+- **`TCP_NODELAY`:** built-in TLS and cleartext listeners enable `{nodelay, true}`
+  by default so single-stream responses leave without Nagle delay while
+  outbound batching coalesces multiplexed bursts. Override on TLS listeners with
+  `ssl_opts => [{nodelay, false}]`; cleartext TCP listeners always set
+  `{nodelay, true}`, and `h2:serve_socket/2` leaves listen-socket options to
+  the caller.
 
 The `Headers` argument is the request header list with pseudo-headers stripped, except `:authority`, `:scheme`, and `:protocol`, which are kept so adapters can reconstruct the request authority/scheme (a compliant client may send `:authority` and no `host` header) and read the Extended CONNECT token. `:method` and `:path` are already passed as the separate `Method`/`Path` arguments. Read what you need and strip these pseudo-headers before exposing the list as ordinary application headers:
 
@@ -221,7 +268,7 @@ h2:start_server(8443, #{cert => ..., key => ..., handler => ...,
                         acceptors => 100}).
 ```
 
-Default is `erlang:system_info(schedulers)` (one per core). 100 is a good ceiling for high connection-rate workloads; going higher rarely helps. Complementary knobs: kernel `somaxconn` / `tcp_max_syn_backlog`, OS-level SSL session cache, and a `handler` that spawns per request (the built-in server loop already does).
+Default is `erlang:system_info(schedulers)` (one per core). 100 is a good ceiling for high connection-rate workloads; going higher rarely helps. Complementary knobs: kernel `somaxconn` / `tcp_max_syn_backlog`, OS-level SSL session cache, and a `handler` that spawns per request (the built-in server owner loop does this under the default `handler_mode => spawn`; with `handler_mode => inline`, spawn your own worker).
 
 ## CONNECT tunnels (RFC 9113 §8.5)
 
@@ -372,15 +419,17 @@ fun(Conn, Sid, _Method, _Path, _Headers) ->
 end.
 ```
 
-`h2:set_stream_handler/3,4` works after the stream exists too: any events that arrived before registration are buffered and replayed to the handler in order, never dropped to the owner.
+`h2:set_stream_handler/3,4` works after the stream exists too: when no connection-wide `stream_handler` is set (or on a client stream created with `defer => true`), events that arrived before registration are buffered and replayed to the handler in arrival order, never dropped to the owner. When a server configures a connection-wide `stream_handler => Pid`, events arriving before a per-stream `set_stream_handler/3,4` override are already delivered directly to that default `stream_handler` rather than buffered or replayed.
 
-**Receive backpressure.** By default the stream receive window is replenished on dispatch, so a slow handler's mailbox can grow unbounded. Pass `#{flow_control => manual}` (at request time or in `set_stream_handler/4`) and call `h2:consume/3` after processing, so `WINDOW_UPDATE` tracks consumer progress:
+**Receive backpressure.** By default (`auto`) the stream receive window is replenished on dispatch, so a slow handler's mailbox can grow unbounded. Pass `#{flow_control => manual}` (at request time, in `set_stream_handler/4`, or connection-wide on a server) and call `h2:consume/3` after processing, so `WINDOW_UPDATE` tracks consumer progress:
 
 ```erlang
 {ok, Sid} = h2:request(Conn, Headers, #{handler => self(), flow_control => manual}),
 %% ... after handling N received bytes:
 ok = h2:consume(Conn, Sid, N).
 ```
+
+Per RFC 9113 §6.1 and §6.9, DATA frame padding consumes the wire receive window even though applications only see the unpadded payload. `h2` tracks discarded padding separately from unconsumed application bytes, piggybacking it onto `h2:consume/3` (or replenishing only the discarded padding if padding alone exhausts or halves the window), so padding cannot leak credit or deadlock a stream while unconsumed application bytes remain strictly backpressured. Once the peer sends `END_STREAM`, no further stream-level `WINDOW_UPDATE` is sent.
 
 **Receive windows for large downloads.** `settings.initial_window_size` only sizes each stream's window; every stream also shares one connection window, which stays at 65,535 bytes unless you set `connection_window_size` (65535..2147483647). With the default, a download moves at most 64 KB per round trip. Raise both for large bodies over high-latency links; the same option is accepted by `h2:start_server/2,3` and `h2:serve_socket/2`:
 
@@ -391,7 +440,7 @@ ok = h2:consume(Conn, Sid, N).
 
 An invalid value makes `h2:connect/3`, `h2:start_server/2,3` and `h2:serve_socket/2` return `{error, {invalid_option, {connection_window_size, V}}}` before any socket is opened or taken. An invalid `max_body_size` or `goaway_timeout` is refused the same way, with `{error, {badarg, {Option, V}}}`.
 
-**Send backpressure.** `h2:send_data/4` buffers when the peer's window is shut and returns `{error, send_buffer_full}` once the per-stream cap is reached (non-blocking; back off and retry). For a blocking send, `h2:send_data/5` with `#{block => Timeout}` waits until the window accepts the data, returning `ok` or `{error, timeout}`:
+**Send backpressure.** `h2:send_data/4` buffers when the peer's window is shut and returns `{error, send_buffer_full}` once the per-stream cap (1 MiB) is reached (non-blocking; back off and retry). For a blocking send, `h2:send_data/5` with `#{block => Timeout}` waits until the buffered bytes are written to the transport (`ok` is returned only after the transport write succeeds), `Timeout` expires (`{error, timeout}`), or the stream/connection fails (`{error, Reason}`):
 
 ```erlang
 case h2:send_data(Conn, Sid, Msg, false, #{block => 5000}) of
@@ -454,7 +503,7 @@ init(Ref, _Transport, Opts) ->
     receive {'DOWN', MRef, process, Conn, _} -> ok end.
 ```
 
-`Opts` is the same map `h2:start_server/2` takes. `serve_socket/2` reads `handler` and the connection options from it (`settings`, `enable_connect_protocol`, `connection_window_size`, `notify_peer_settings`, `max_body_size`, `goaway_timeout`); the listener keys are ignored.
+`Opts` is the same map `h2:start_server/2` takes. `serve_socket/2` reads `handler`, `handler_mode`, and the connection options from it (`settings`, `enable_connect_protocol`, `connection_window_size`, `notify_peer_settings`, `max_body_size`, `goaway_timeout`, `flow_control`, `stream_handler`); the listener keys are ignored.
 
 Wire it up:
 
@@ -534,14 +583,17 @@ One port, TLS picks per connection. Handshake in the per-connection process, not
 
 ## Performance
 
-Each connection is one `h2_connection` gen_statem that owns the socket; each
-request is handled in its own process, so in-flight concurrency scales with BEAM
-schedulers.
+Each connection is one `h2_connection` gen_statem that owns the socket; under
+the default `handler_mode => spawn`, each request is handled in its own process
+so in-flight concurrency scales with BEAM schedulers (with
+`handler_mode => inline`, the handler runs in the server connection owner loop
+and should spawn its own worker for concurrent or blocking work).
 
 For the common request/response, prefer `h2:respond/5` (status + headers + body
-in one call and one coalesced socket write) over `h2:send_response/4` +
-`h2:send_data/4` (two `gen_statem` round-trips and two writes). Use the granular
-pair when the body is produced or streamed incrementally.
+in one call, coalescing HEADERS with ready DATA frames and batching consecutive
+compatible responses) over `h2:send_response/4` + `h2:send_data/4` (two
+`gen_statem` round-trips). Use the granular pair when the body is produced or
+streamed incrementally.
 
 Indicative h2c throughput, `h2load` on a 14-core machine with a "Hello, World!"
 handler, against cowboy 2.14 on the same box:
