@@ -1335,13 +1335,16 @@ handle_frame(_StateName, {window_update, 0, Increment}, #state{conn_window_size 
 
 handle_frame(_StateName, {window_update, StreamId, Increment}, #state{streams = Streams} = State) ->
     case maps:find(StreamId, Streams) of
-        {ok, #stream{window_size = Window} = Stream} ->
+        {ok, #stream{state = closed}} ->
+            %% RFC 9113 §5.1: ignore WINDOW_UPDATE frames received on a closed stream.
+            {ok, connected, State};
+        {ok, #stream{state = SState, window_size = Window} = Stream} ->
             NewWindow = Window + Increment,
             if
                 NewWindow > ?MAX_WINDOW_SIZE ->
                     {ok, connected,
                      reset_stream(StreamId, flow_control_error, State)};
-                true ->
+                SState =:= open; SState =:= half_closed_remote ->
                     Stream1 = Stream#stream{window_size = NewWindow},
                     State1 = State#state{streams = maps:put(StreamId, Stream1, Streams)},
                     case flush_stream(StreamId, State1) of
@@ -1350,7 +1353,10 @@ handle_frame(_StateName, {window_update, StreamId, Increment}, #state{streams = 
                         {error, Reason, State2} ->
                             {stop, {shutdown, {send_failed, Reason}},
                              fail_all_send_waiters(Reason, State2)}
-                    end
+                    end;
+                true ->
+                    Stream1 = Stream#stream{window_size = NewWindow},
+                    {ok, connected, State#state{streams = maps:put(StreamId, Stream1, Streams)}}
             end;
         error ->
             %% RFC 9113 §5.1: a frame other than HEADERS/PRIORITY on an idle
@@ -3129,11 +3135,13 @@ flush_stream(StreamId, State) ->
 
 %% Once a stream's send_buffer has fully drained, emit any trailers that were
 %% deferred by handle_send_trailers so END_STREAM never overtakes the DATA.
+%% RFC 9113 §5.1 / §6.4: only emit on streams still eligible to send.
 maybe_flush_pending_trailers(StreamId, #state{streams = Streams} = State) ->
     case maps:find(StreamId, Streams) of
-        {ok, #stream{send_buffer = <<>>, pending_end_stream = false,
+        {ok, #stream{state = SState, send_buffer = <<>>, pending_end_stream = false,
                      pending_trailers = Trailers} = Stream}
-          when Trailers =/= undefined ->
+          when (SState =:= open orelse SState =:= half_closed_remote),
+               Trailers =/= undefined ->
             emit_trailers_frame(StreamId, Trailers, Stream, State);
         _ ->
             {ok, State}
@@ -3667,6 +3675,7 @@ close_stream(StreamId, Reason, #state{streams = Streams} = State0) ->
             put_stream(StreamId,
                        Stream0#stream{state = closed, closed_reason = Reason,
                                       send_buffer = <<>>, pending_end_stream = false,
+                                      pending_trailers = undefined,
                                       send_waiters = []},
                        State0a);
         error ->
@@ -3964,9 +3973,10 @@ flush_stream_one_chunk(StreamId, #state{streams = Streams,
                 {error, _Reason, _State1} = Err ->
                     Err
             end;
-        {ok, #stream{send_buffer = <<>>, send_waiters = Waiters,
+        {ok, #stream{state = SState, send_buffer = <<>>, send_waiters = Waiters,
                      pending_trailers = Trailers,
-                     send_queue_key = Key} = Stream} ->
+                     send_queue_key = Key} = Stream}
+          when SState =:= open; SState =:= half_closed_remote ->
             State1 = case Key of
                 undefined -> State;
                 _ ->
@@ -3977,7 +3987,8 @@ flush_stream_one_chunk(StreamId, #state{streams = Streams,
         {ok, #stream{send_buffer = Buffer, window_size = StreamWindow,
                      pending_end_stream = PendingEnd, state = StreamState,
                      send_waiters = Waiters,
-                     pending_trailers = Trailers} = Stream} ->
+                     pending_trailers = Trailers} = Stream}
+          when StreamState =:= open; StreamState =:= half_closed_remote ->
             Available = min(ConnWindow, StreamWindow),
             %% Stage the whole flow-control-ready batch (bounded by the coalesce
             %% cap) and write it in one go, chunked to MaxFrameSize frames.
@@ -4039,6 +4050,13 @@ flush_stream_one_chunk(StreamId, #state{streams = Streams,
                             end
                     end
             end;
+        {ok, #stream{send_queue_key = Key} = Stream} when Key =/= undefined ->
+            %% Stream is closed or half_closed_local: drop any stale queue entry
+            %% and emit nothing (RFC 9113 §5.1 / §6.4).
+            {Stream1, State0} = dequeue_send(Stream, State),
+            {ok, State0#state{streams = maps:put(StreamId, Stream1, Streams)}, false};
+        {ok, _} ->
+            {ok, State, false};
         error ->
             {ok, State, false}
     end.
