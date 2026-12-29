@@ -4498,4 +4498,24 @@ send_queue_primitives_invariant_test() ->
     Q7 = close_stream(5, end_stream, Q6),
     assert_send_queue_invariant(Q7),
     ?assertEqual([], gb_trees:values(Q7#state.send_queue)).
+
+%% Verify exact wire-byte accounting for DATA frame chunking and HEADERS/CONTINUATION
+%% blocks used by response batch budgeting (?GATHER_MAX_BYTES).
+batch_wire_bytes_accounting_test_() ->
+    DataChecks =
+        [?_assertEqual(
+             iolist_size(data_frames(1, binary:copy(<<$a>>, Size), Mfs, End)),
+             data_frames_wire_bytes(Size, Mfs))
+         || Size <- [1, 100, 16383, 16384, 16385, 32740, 32741, 32768, 50000, 65535, 102400],
+            Mfs <- [16384, 32768],
+            End <- [false, true]],
+    HdrChecks =
+        [begin
+             HB = binary:copy(<<$h>>, Size),
+             {Io, WireBytes} = end_stream_header_block_iodata(3, HB, Mfs),
+             ?_assertEqual(iolist_size(Io), WireBytes)
+         end
+         || Size <- [1, 128, 16383, 16384, 16385, 32768, 40000],
+            Mfs <- [16384, 32768]],
+    [?_assertEqual(0, data_frames_wire_bytes(0, 16384))] ++ DataChecks ++ HdrChecks.
 -endif.
