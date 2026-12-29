@@ -103,6 +103,13 @@
 %% drain via the existing {flush_stream,_} self-cast, one write per cap-sized
 %% batch, so multi-MB responses keep yielding to inbound frames.
 -define(MAX_COALESCED_BODY_BYTES, 1024 * 1024).
+%% Outbound response gather caps: with TCP_NODELAY enabled, every Transport:send
+%% costs a syscall — and over TLS a sync gen_statem:call into tls_sender plus an
+%% AEAD record. Draining already-queued `{respond, ...}' calls with `after 0'
+%% coalesces multiplexed bursts above TLS while adding zero timer delay to
+%% single-stream requests.
+-define(GATHER_MAX_RESPONSES, 64).
+-define(GATHER_MAX_BYTES, 65536).
 
 %% Stream states per RFC 7540 Section 5.1
 -record(stream, {
@@ -2531,20 +2538,71 @@ report_peer_settings(Opts) ->
     maps:get(report_peer_settings, Opts, false) =:= true.
 
 %% Combined response: status + headers + full body in one gen_statem call and a
-%% single socket write (HEADERS coalesced with the DATA frame). This halves the
-%% per-request round-trips and syscalls versus send_response + send_data. The
-%% fast path covers the common case; anything it does not cover replies
-%% `need_fallback' and h2:respond/5 retries via the granular API. Validation
-%% mirrors handle_send_response exactly.
-handle_respond(From, StreamId, Status, Headers, Body,
-               #state{mode = server, streams = Streams, encode_context = EncCtx,
-                      conn_window_size = ConnWindow,
-                      peer_max_frame_size = MaxFrameSize} = State) ->
+%% single socket write (HEADERS coalesced with the DATA frame). When additional
+%% `{respond, ...}' calls are already queued in our mailbox, gather_responds/5
+%% drains up to ?GATHER_MAX_RESPONSES / ?GATHER_MAX_BYTES with `after 0' and
+%% flushes the batch in one sock_send (1 tls_sender call, 1 AEAD record, 1 TCP
+%% write) without adding any timer delay to single-stream requests. Anything the
+%% fast path cannot cover replies `need_fallback' and h2:respond/5 retries via
+%% the granular API. Validation mirrors handle_send_response exactly.
+handle_respond(From, StreamId, Status, Headers, Body, #state{mode = server} = State) ->
+    case stage_respond(StreamId, Status, Headers, Body, State) of
+        {staged, IoData, WireBytes, State1} ->
+            {IoAcc, Replies, StateN} =
+                gather_responds(1, WireBytes, [IoData], [{reply, From, ok}], State1),
+            BatchIo = case IoAcc of
+                [Single] -> Single;
+                _        -> lists:reverse(IoAcc)
+            end,
+            case sock_send(StateN, BatchIo) of
+                ok ->
+                    {keep_state, StateN, lists:reverse(Replies)};
+                {error, Reason} ->
+                    ErrReplies = [case R of
+                        {reply, F, ok} -> {reply, F, {error, Reason}};
+                        Other          -> Other
+                    end || R <- lists:reverse(Replies)],
+                    {stop_and_reply, {shutdown, {send_failed, Reason}},
+                     ErrReplies, StateN}
+            end;
+        {reply_only, Reply} ->
+            {keep_state, State, [{reply, From, Reply}]}
+    end;
+handle_respond(From, _StreamId, _Status, _Headers, _Body, State) ->
+    {keep_state, State, [{reply, From, {error, not_server}}]}.
+
+gather_responds(Count, Bytes, IoAcc, Replies, State)
+  when Count >= ?GATHER_MAX_RESPONSES; Bytes >= ?GATHER_MAX_BYTES ->
+    {IoAcc, Replies, State};
+gather_responds(Count, Bytes, IoAcc, Replies, State) ->
+    receive
+        {'$gen_call', From, {respond, StreamId, Status, Headers, Body}} ->
+            case stage_respond(StreamId, Status, Headers, Body, State) of
+                {staged, IoData, WireBytes, State1} ->
+                    gather_responds(Count + 1, Bytes + WireBytes,
+                                    [IoData | IoAcc],
+                                    [{reply, From, ok} | Replies],
+                                    State1);
+                {reply_only, Reply} ->
+                    {IoAcc, [{reply, From, Reply} | Replies], State}
+            end
+    after 0 ->
+        {IoAcc, Replies, State}
+    end.
+
+%% Stage one fast-path response without touching the socket yet: validate,
+%% HPACK-encode (advancing encode_context in wire order), build frame iodata,
+%% and advance stream/window state. Returns `{staged, IoData, WireBytes, State1}'
+%% or `{reply_only, Reply}' (leaving State and encode_context untouched).
+stage_respond(StreamId, Status, Headers, Body,
+              #state{streams = Streams, encode_context = EncCtx,
+                     conn_window_size = ConnWindow,
+                     peer_max_frame_size = MaxFrameSize} = State) ->
     case maps:find(StreamId, Streams) of
         _ when Status >= 100, Status < 200, Status =/= 101 ->
             %% respond/5 sends a complete response; a 1xx is interim and
             %% goes through send_response/4 (RFC 9110 §15.2).
-            {keep_state, State, [{reply, From, {error, informational_status}}]};
+            {reply_only, {error, informational_status}};
         {ok, #stream{state = St, request_method = ReqMethod,
                      window_size = StreamWindow} = Stream}
           when (St == open orelse St == half_closed_remote)
@@ -2554,26 +2612,24 @@ handle_respond(From, StreamId, Status, Headers, Body,
                           | h2_headers:outbound_response_headers(Status, Headers)],
             case check_outbound(response, AllHeaders, State) of
                 {error, _} = Err ->
-                    {keep_state, State, [{reply, From, Err}]};
+                    {reply_only, Err};
                 ok ->
                     {HeaderBlock, EncCtx1} = h2_hpack:encode(AllHeaders, EncCtx),
                     NoContent = h2_headers:no_content_status(ReqMethod, Status),
-                    HeadersFit = byte_size(HeaderBlock) =< MaxFrameSize,
+                    HdrLen = byte_size(HeaderBlock),
+                    HeadersFit = HdrLen =< MaxFrameSize,
                     BodySize = byte_size(Body),
                     if
                         %% Headers-only end-of-stream (no-content response,
-                        %% whose body is dropped, or empty body).
-                        %% send_header_block also handles CONTINUATION for big
-                        %% blocks.
+                        %% whose body is dropped, or empty body). Handles
+                        %% CONTINUATION frames when HdrLen > MaxFrameSize.
                         NoContent orelse BodySize =:= 0 ->
-                            case send_header_block(StreamId, HeaderBlock, true, State) of
-                                ok ->
-                                    finish_respond(From, StreamId,
-                                                   Stream#stream{no_content_sent = NoContent},
-                                                   AllHeaders, EncCtx1, St, 0, State);
-                                {error, R} ->
-                                    send_failed(From, R, State)
-                            end;
+                            {IoData, WireBytes} =
+                                end_stream_header_block_iodata(StreamId, HeaderBlock, MaxFrameSize),
+                            State1 = commit_respond(
+                                StreamId, Stream#stream{no_content_sent = NoContent},
+                                AllHeaders, EncCtx1, St, 0, State),
+                            {staged, IoData, WireBytes, State1};
                         %% Coalesce HEADERS + every flow-control-ready DATA
                         %% frame into one write (up to ?MAX_COALESCED_BODY_BYTES),
                         %% and buffer any flow-control-blocked remainder right
@@ -2582,83 +2638,66 @@ handle_respond(From, StreamId, Status, Headers, Body,
                         HeadersFit andalso BodySize =< ?MAX_SEND_BUFFER_BYTES ->
                             Available = max(0, min(ConnWindow, StreamWindow)),
                             ToSend = min(min(Available, ?MAX_COALESCED_BODY_BYTES), BodySize),
-                            HdrLen = byte_size(HeaderBlock),
                             HdrPrefix = <<HdrLen:24, ?HEADERS:8, ?FLAG_END_HEADERS:8,
                                           0:1, StreamId:31>>,
                             if
                                 ToSend =:= BodySize ->
                                     IoData = [HdrPrefix, HeaderBlock
                                               | data_frames(StreamId, Body, MaxFrameSize, true)],
-                                    case sock_send(State, IoData) of
-                                        ok ->
-                                            finish_respond(From, StreamId, Stream, AllHeaders,
-                                                           EncCtx1, St, BodySize, State);
-                                        {error, R} ->
-                                            send_failed(From, R, State)
-                                    end;
+                                    State1 = commit_respond(
+                                        StreamId, Stream, AllHeaders, EncCtx1, St, BodySize, State),
+                                    {staged, IoData, HdrLen + 9 + BodySize + 9, State1};
                                 ToSend > 0 ->
                                     <<SendData:ToSend/binary, Remaining/binary>> = Body,
                                     IoData = [HdrPrefix, HeaderBlock
                                               | data_frames(StreamId, SendData, MaxFrameSize, false)],
-                                    case sock_send(State, IoData) of
-                                        ok ->
-                                            Stream1 = Stream#stream{
-                                                response_headers = AllHeaders,
-                                                response_seen_final = true,
-                                                window_size = StreamWindow - ToSend,
-                                                send_buffer = Remaining,
-                                                pending_end_stream = true
-                                            },
-                                            State0 = enqueue_send(
-                                                StreamId, Stream1,
-                                                State#state{
-                                                    encode_context = EncCtx1,
-                                                    conn_window_size = ConnWindow - ToSend
-                                                }),
-                                            {keep_state, State0, [{reply, From, ok}]};
-                                        {error, R} ->
-                                            send_failed(From, R, State)
-                                    end;
+                                    Stream1 = Stream#stream{
+                                        response_headers = AllHeaders,
+                                        response_seen_final = true,
+                                        window_size = StreamWindow - ToSend,
+                                        send_buffer = Remaining,
+                                        pending_end_stream = true
+                                    },
+                                    State1 = enqueue_send(
+                                        StreamId, Stream1,
+                                        State#state{
+                                            encode_context = EncCtx1,
+                                            conn_window_size = ConnWindow - ToSend
+                                        }),
+                                    {staged, IoData, HdrLen + 9 + ToSend + 9, State1};
                                 true ->
                                     %% Peer window is currently 0: write HEADERS now
                                     %% and queue the full body for WINDOW_UPDATE.
-                                    case sock_send(State, [HdrPrefix, HeaderBlock]) of
-                                        ok ->
-                                            Stream1 = Stream#stream{
-                                                response_headers = AllHeaders,
-                                                response_seen_final = true,
-                                                send_buffer = Body,
-                                                pending_end_stream = true
-                                            },
-                                            State0 = enqueue_send(
-                                                StreamId, Stream1,
-                                                State#state{encode_context = EncCtx1}),
-                                            {keep_state, State0, [{reply, From, ok}]};
-                                        {error, R} ->
-                                            send_failed(From, R, State)
-                                    end
+                                    Stream1 = Stream#stream{
+                                        response_headers = AllHeaders,
+                                        response_seen_final = true,
+                                        send_buffer = Body,
+                                        pending_end_stream = true
+                                    },
+                                    State1 = enqueue_send(
+                                        StreamId, Stream1,
+                                        State#state{encode_context = EncCtx1}),
+                                    {staged, [HdrPrefix, HeaderBlock], HdrLen + 9, State1}
                             end;
                         %% Oversized headers (>MaxFrameSize) or body (>MAX_SEND_BUFFER_BYTES):
                         %% let the granular path emit CONTINUATION frames or report
                         %% send_buffer_full. Drop EncCtx1 so the dynamic table is only
                         %% updated once, by the fallback encode.
                         true ->
-                            {keep_state, State, [{reply, From, need_fallback}]}
+                            {reply_only, need_fallback}
                     end
             end;
         {ok, _} ->
             %% Wrong stream state: let the granular path produce the right error.
-            {keep_state, State, [{reply, From, need_fallback}]};
+            {reply_only, need_fallback};
         error ->
-            {keep_state, State, [{reply, From, {error, unknown_stream}}]}
-    end;
-handle_respond(From, _StreamId, _Status, _Headers, _Body, State) ->
-    {keep_state, State, [{reply, From, {error, not_server}}]}.
+            {reply_only, {error, unknown_stream}}
+    end.
 
-%% Commit the post-send stream/window state for handle_respond. BodySize is 0
-%% for headers-only responses. Matches the open->half_closed_local /
+%% Commit the post-send stream/window state for a completed respond/5. BodySize
+%% is 0 for headers-only responses. Matches the open->half_closed_local /
 %% half_closed_remote->closed transition used by the granular send path.
-finish_respond(From, StreamId, #stream{window_size = StreamWindow} = Stream,
+commit_respond(StreamId, #stream{window_size = StreamWindow} = Stream,
                AllHeaders, EncCtx1, OldState, BodySize,
                #state{conn_window_size = ConnWindow} = State) ->
     NewSt = after_local_end(OldState),
@@ -2668,7 +2707,29 @@ finish_respond(From, StreamId, #stream{window_size = StreamWindow} = Stream,
     State0 = put_stream(StreamId, Stream1, State),
     State1 = State0#state{encode_context = EncCtx1,
                           conn_window_size = ConnWindow - BodySize},
-    {keep_state, close_if_ended(StreamId, NewSt, State1), [{reply, From, ok}]}.
+    close_if_ended(StreamId, NewSt, State1).
+
+end_stream_header_block_iodata(StreamId, HeaderBlock, MaxFrameSize) ->
+    Len = byte_size(HeaderBlock),
+    case Len =< MaxFrameSize of
+        true ->
+            Flags = ?FLAG_END_STREAM bor ?FLAG_END_HEADERS,
+            {[<<Len:24, ?HEADERS:8, Flags:8, 0:1, StreamId:31>>, HeaderBlock], Len + 9};
+        false ->
+            <<First:MaxFrameSize/binary, Rest/binary>> = HeaderBlock,
+            {ContIo, ContBytes} = continuation_iodata(StreamId, Rest, MaxFrameSize),
+            {[<<MaxFrameSize:24, ?HEADERS:8, ?FLAG_END_STREAM:8, 0:1, StreamId:31>>, First | ContIo],
+             MaxFrameSize + 9 + ContBytes}
+    end.
+
+continuation_iodata(StreamId, Rest, MaxFrameSize) when byte_size(Rest) =< MaxFrameSize ->
+    Len = byte_size(Rest),
+    {[<<Len:24, ?CONTINUATION:8, ?FLAG_END_HEADERS:8, 0:1, StreamId:31>>, Rest], Len + 9};
+continuation_iodata(StreamId, Rest, MaxFrameSize) ->
+    <<Chunk:MaxFrameSize/binary, More/binary>> = Rest,
+    {TailIo, TailBytes} = continuation_iodata(StreamId, More, MaxFrameSize),
+    {[<<MaxFrameSize:24, ?CONTINUATION:8, 0:8, 0:1, StreamId:31>>, Chunk | TailIo],
+     MaxFrameSize + 9 + TailBytes}.
 
 %% RFC 9113 §4.2: a HEADERS frame's payload must not exceed
 %% SETTINGS_MAX_FRAME_SIZE advertised by the peer. If our encoded block is
@@ -3447,35 +3508,158 @@ enqueue_send(StreamId, Stream,
 %% Drain only streams with buffered outbound DATA in FIFO order, stopping
 %% immediately once conn_window_size hits 0 or every queued stream has been
 %% visited once (streams blocked on their own stream window stay queued for
-%% their stream-level WINDOW_UPDATE).
+%% their stream-level WINDOW_UPDATE). Ready frames across multiple streams are
+%% coalesced into a single sock_send (bounded by ?MAX_COALESCED_BODY_BYTES) so
+%% a connection-level WINDOW_UPDATE pays one Transport:send / tls_sender call.
 flush_send_buffers(#state{conn_window_size = W} = State) when W =< 0 ->
     State;
 flush_send_buffers(#state{send_queue_len = 0} = State) ->
     State;
 flush_send_buffers(#state{send_queue_len = Len} = State) ->
-    flush_send_queue(Len, State).
+    flush_send_queue(Len, 0, [], [], State).
 
-flush_send_queue(0, State) ->
-    State;
-flush_send_queue(_N, #state{conn_window_size = W} = State) when W =< 0 ->
-    State;
-flush_send_queue(N, #state{send_queue = Q, send_queue_len = Len,
-                           streams = Streams} = State) ->
+flush_send_queue(0, _Bytes, IoAcc, PostIds, State) ->
+    commit_flush_batch(IoAcc, PostIds, State);
+flush_send_queue(_N, _Bytes, IoAcc, PostIds, #state{conn_window_size = W} = State)
+  when W =< 0 ->
+    commit_flush_batch(IoAcc, PostIds, State);
+flush_send_queue(N, Bytes, IoAcc, PostIds, State)
+  when Bytes >= ?MAX_COALESCED_BODY_BYTES ->
+    State1 = commit_flush_batch(IoAcc, PostIds, State),
+    flush_send_queue(N, 0, [], [], State1);
+flush_send_queue(N, Bytes, IoAcc, PostIds,
+                 #state{send_queue = Q, send_queue_len = Len,
+                        streams = Streams, conn_window_size = ConnWindow,
+                        peer_max_frame_size = MaxFrameSize} = State) ->
     case queue:out(Q) of
         {empty, _} ->
-            State#state{send_queue_len = 0};
+            commit_flush_batch(IoAcc, PostIds, State#state{send_queue_len = 0});
         {{value, StreamId}, Q1} ->
             State0 = State#state{send_queue = Q1, send_queue_len = max(0, Len - 1)},
             case maps:find(StreamId, Streams) of
-                {ok, #stream{state = SState} = Stream}
+                {ok, #stream{send_buffer = <<>>, pending_end_stream = true,
+                             state = SState, send_waiters = Waiters,
+                             pending_trailers = Trailers} = Stream}
                   when SState =:= open; SState =:= half_closed_remote ->
+                    NewStreamState = after_local_end(SState),
+                    Stream1 = Stream#stream{
+                        pending_end_stream = false,
+                        in_send_queue = false,
+                        state = NewStreamState
+                    },
+                    State1 = put_stream(StreamId, Stream1, State0),
+                    State2 = case NewStreamState =:= closed
+                                 andalso SState =:= half_closed_remote of
+                        true  -> close_stream(StreamId, end_stream, State1);
+                        false -> State1
+                    end,
+                    Io = h2_frame:encode_iodata(h2_frame:data(StreamId, <<>>, true)),
+                    PostIds1 = maybe_add_post(StreamId,
+                                              Waiters =/= [] orelse Trailers =/= undefined,
+                                              PostIds),
+                    flush_send_queue(N - 1, Bytes + 9, [Io | IoAcc], PostIds1, State2);
+                {ok, #stream{send_buffer = <<>>, send_waiters = Waiters,
+                             pending_trailers = Trailers,
+                             state = SState} = Stream}
+                  when SState =:= open; SState =:= half_closed_remote ->
+                    State1 = State0#state{
+                        streams = maps:put(StreamId, Stream#stream{in_send_queue = false}, Streams)
+                    },
+                    PostIds1 = maybe_add_post(StreamId,
+                                              Waiters =/= [] orelse Trailers =/= undefined,
+                                              PostIds),
+                    flush_send_queue(N - 1, Bytes, IoAcc, PostIds1, State1);
+                {ok, #stream{send_buffer = Buffer, window_size = StreamWindow,
+                             pending_end_stream = PendingEnd, state = StreamState,
+                             send_waiters = Waiters,
+                             pending_trailers = Trailers} = Stream}
+                  when StreamState =:= open; StreamState =:= half_closed_remote ->
                     Stream0 = Stream#stream{in_send_queue = false},
-                    State1 = State0#state{streams = maps:put(StreamId, Stream0, Streams)},
-                    State2 = flush_stream_buffer(StreamId, State1),
-                    flush_send_queue(N - 1, State2);
+                    Available = min(ConnWindow, StreamWindow),
+                    Room = ?MAX_COALESCED_BODY_BYTES - Bytes,
+                    ToSend = min(min(Available, Room), byte_size(Buffer)),
+                    case ToSend =< 0 of
+                        true ->
+                            %% Blocked on stream window: re-enqueue for its WINDOW_UPDATE.
+                            State1 = enqueue_send(StreamId, Stream0, State0),
+                            flush_send_queue(N - 1, Bytes, IoAcc, PostIds, State1);
+                        false ->
+                            <<SendData:ToSend/binary, Remaining/binary>> = Buffer,
+                            IsEnd = PendingEnd andalso Remaining == <<>>,
+                            Io = data_frames(StreamId, SendData, MaxFrameSize, IsEnd),
+                            NewStreamState = case IsEnd of
+                                true  -> after_local_end(StreamState);
+                                false -> StreamState
+                            end,
+                            NewConnWindow = ConnWindow - ToSend,
+                            NewStreamWindow = StreamWindow - ToSend,
+                            StillPending = Remaining =/= <<>>,
+                            Stream1 = Stream0#stream{
+                                send_buffer = Remaining,
+                                window_size = NewStreamWindow,
+                                pending_end_stream = PendingEnd andalso StillPending,
+                                state = NewStreamState
+                            },
+                            State1 = case StillPending andalso NewStreamState =/= closed of
+                                true ->
+                                    enqueue_send(StreamId, Stream1, State0);
+                                false when NewStreamState =/= StreamState ->
+                                    put_stream(StreamId, Stream1, State0);
+                                false ->
+                                    State0#state{streams = maps:put(StreamId, Stream1, Streams)}
+                            end,
+                            State2 = State1#state{conn_window_size = NewConnWindow},
+                            State3 = case NewStreamState =:= closed
+                                         andalso StreamState =:= half_closed_remote of
+                                true  -> close_stream(StreamId, end_stream, State2);
+                                false -> State2
+                            end,
+                            case StillPending
+                                 andalso NewConnWindow > 0
+                                 andalso NewStreamWindow > 0
+                                 andalso NewStreamState =/= closed of
+                                true ->
+                                    gen_statem:cast(self(), {flush_stream, StreamId});
+                                false ->
+                                    ok
+                            end,
+                            NeedsPost = (not StillPending)
+                                        andalso (Waiters =/= []
+                                                 orelse Trailers =/= undefined),
+                            PostIds1 = maybe_add_post(StreamId, NeedsPost, PostIds),
+                            flush_send_queue(N - 1, Bytes + ToSend, [Io | IoAcc],
+                                             PostIds1, State3)
+                    end;
                 _ ->
-                    flush_send_queue(N - 1, State0)
+                    flush_send_queue(N - 1, Bytes, IoAcc, PostIds, State0)
             end
+    end.
+
+maybe_add_post(StreamId, true, PostIds) -> [StreamId | PostIds];
+maybe_add_post(_StreamId, false, PostIds) -> PostIds.
+
+commit_flush_batch([], [], State) ->
+    State;
+commit_flush_batch([], PostIds, State) ->
+    run_post_drains(lists:reverse(PostIds), State);
+commit_flush_batch([Single], PostIds, State) ->
+    case sock_send(State, Single) of
+        ok -> run_post_drains(lists:reverse(PostIds), State);
+        {error, _} -> State
+    end;
+commit_flush_batch(IoAcc, PostIds, State) ->
+    case sock_send(State, lists:reverse(IoAcc)) of
+        ok -> run_post_drains(lists:reverse(PostIds), State);
+        {error, _} -> State
+    end.
+
+run_post_drains([], State) ->
+    State;
+run_post_drains([StreamId | Rest], State) ->
+    State1 = release_send_waiters_if_drained(StreamId, State),
+    case maybe_flush_pending_trailers(StreamId, State1) of
+        {ok, State2} -> run_post_drains(Rest, State2);
+        {error, _, State2} -> State2
     end.
 
 %% Backwards-compatible wrapper used by callers that don't care about

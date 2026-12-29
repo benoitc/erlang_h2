@@ -57,6 +57,15 @@ concurrent_over_window_send_queue_test_() ->
 consume_half_closed_remote_no_window_update_test_() ->
     {timeout, 30, fun consume_half_closed_remote_no_wu/0}.
 
+gather_responds_batches_concurrent_writes_test_() ->
+    {timeout, 30, fun gather_responds_batches_concurrent_writes/0}.
+
+gather_responds_preserves_errors_in_batch_test_() ->
+    {timeout, 30, fun gather_responds_preserves_errors_in_batch/0}.
+
+flush_send_buffers_coalesces_across_streams_test_() ->
+    {timeout, 30, fun flush_send_buffers_coalesces_across_streams/0}.
+
 write_count() ->
     {ok, _} = application:ensure_all_started(h2),
     TestPid = self(),
@@ -204,6 +213,198 @@ consume_half_closed_remote_no_wu() ->
     ?assertEqual(Payload, collect_body(Client, Sid, <<>>)),
     _ = h2:close(Client),
     ok = h2:stop_server(Server).
+
+%% When 16 concurrent h2:respond/5 calls are queued on the same h2_connection,
+%% gather_responds must flush all 16 responses (16 HEADERS + 16 DATA frames)
+%% in a single Transport:send write, preserving exact per-stream payloads and
+%% HPACK encoding order.
+gather_responds_batches_concurrent_writes() ->
+    {ok, _} = application:ensure_all_started(h2),
+    TestPid = self(),
+    Ref = make_ref(),
+    N = 16,
+    Handler = fun(Conn, Sid, _M, Path, _H) ->
+        TestPid ! {ready, Ref, Conn, Sid, self()},
+        receive {go, Ref} -> ok after 5000 -> error(no_go) end,
+        ok = h2:respond(Conn, Sid, 200,
+                        [{<<"content-type">>, <<"text/plain">>},
+                         {<<"x-path">>, Path}],
+                        <<"body:", Path/binary>>)
+    end,
+    {Server, Port} = start_server(tcp, Handler),
+    {ok, Client} = connect(tcp, Port),
+    ok = h2:wait_connected(Client),
+    Host = [{<<"host">>, authority(Port)}],
+    Sids = [begin
+                Path = <<"/r/", (integer_to_binary(I))/binary>>,
+                {ok, S} = h2:request(Client, <<"GET">>, Path, Host),
+                {S, Path}
+            end || I <- lists:seq(1, N)],
+    Ready = [receive {ready, Ref, C, S, HP} -> {C, S, HP}
+             after 5000 -> error(no_ready) end || _ <- lists:seq(1, N)],
+    [{ServerConn, _, _} | _] = Ready,
+    %% Suspend ServerConn while all 16 handlers enqueue their respond/5 calls
+    %% so every {'$gen_call', From, {respond, ...}} is deterministically in the
+    %% mailbox when ServerConn resumes.
+    ok = sys:suspend(ServerConn),
+    1 = erlang:trace(ServerConn, true, [call]),
+    erlang:trace_pattern({h2_connection, sock_send, 2}, true, [local]),
+    [HP ! {go, Ref} || {_, _, HP} <- Ready],
+    wait_mailbox_len(ServerConn, N, 5000),
+    ok = sys:resume(ServerConn),
+    Pending = maps:from_list([{S, <<>>} || {S, _} <- Sids]),
+    {Bodies, Writes} = collect_many_with_writes(Client, ServerConn, Pending, #{}, []),
+    erlang:trace(ServerConn, false, [call]),
+    erlang:trace_pattern({h2_connection, sock_send, 2}, false, [local]),
+    lists:foreach(fun({S, Path}) ->
+        ?assertEqual(<<"body:", Path/binary>>, maps:get(S, Bodies))
+    end, Sids),
+    RespWrites = [W || W <- Writes, has_frame_type(1, W)],
+    %% All 16 responses coalesced into one single sock_send write.
+    ?assertEqual(1, length(RespWrites)),
+    ?assertEqual(N, count_data_frames(hd(RespWrites))),
+    ?assertEqual(ok, h2_connection:verify_stream_counts(ServerConn)),
+    _ = h2:close(Client),
+    ok = h2:stop_server(Server).
+
+%% A batch that encounters a validation error (100 informational) or unknown
+%% stream in the middle must still deliver valid responses, return exact errors
+%% to invalid callers, and keep HPACK state intact for subsequent streams.
+gather_responds_preserves_errors_in_batch() ->
+    {ok, _} = application:ensure_all_started(h2),
+    TestPid = self(),
+    Ref = make_ref(),
+    Handler = fun(Conn, Sid, _M, Path, _H) ->
+        TestPid ! {ready, Ref, Conn, Sid, self()},
+        receive {go, Ref, Action} -> Action after 5000 -> error(no_go) end,
+        case Path of
+            <<"/bad">> ->
+                Res = h2:respond(Conn, Sid, 100, [], <<"nope">>),
+                TestPid ! {err_res, Ref, Sid, Res},
+                ok = h2:respond(Conn, Sid, 200, [], <<"recovered">>);
+            _ ->
+                ok = h2:respond(Conn, Sid, 200, [{<<"x-p">>, Path}], Path)
+        end
+    end,
+    {Server, Port} = start_server(tcp, Handler),
+    {ok, Client} = connect(tcp, Port),
+    ok = h2:wait_connected(Client),
+    Host = [{<<"host">>, authority(Port)}],
+    Paths = [<<"/ok1">>, <<"/bad">>, <<"/ok2">>, <<"/ok3">>],
+    Sids = [begin {ok, S} = h2:request(Client, <<"GET">>, P, Host), {S, P} end
+            || P <- Paths],
+    Ready = [receive {ready, Ref, C, S, HP} -> {C, S, HP}
+             after 5000 -> error(no_ready) end || _ <- Paths],
+    [{ServerConn, _, _} | _] = Ready,
+    ok = sys:suspend(ServerConn),
+    [HP ! {go, Ref, run} || {_, _, HP} <- Ready],
+    %% Also enqueue an unknown-stream call into the same suspended mailbox.
+    UnknownCaller = spawn(fun() ->
+        Res = h2:respond(ServerConn, 99999, 200, [], <<"x">>),
+        TestPid ! {unknown_res, Ref, Res}
+    end),
+    wait_mailbox_len(ServerConn, length(Paths) + 1, 5000),
+    ok = sys:resume(ServerConn),
+    ?assertEqual({error, informational_status},
+                 receive {err_res, Ref, _, R1} -> R1 after 5000 -> error(no_err) end),
+    ?assertEqual({error, unknown_stream},
+                 receive {unknown_res, Ref, R2} -> R2 after 5000 -> error(no_unk) end),
+    _ = UnknownCaller,
+    Bodies = collect_many(Client, maps:from_list([{S, <<>>} || {S, _} <- Sids]), #{}),
+    lists:foreach(fun({S, P}) ->
+        Expected = case P of <<"/bad">> -> <<"recovered">>; _ -> P end,
+        ?assertEqual(Expected, maps:get(S, Bodies))
+    end, Sids),
+    %% Follow-up request proves HPACK dynamic table stayed synchronized.
+    {ok, SAfter} = h2:request(Client, <<"GET">>, <<"/after">>, Host),
+    {_, SAfter, HPAfter} = receive {ready, Ref, C2, SAfter, HP2} -> {C2, SAfter, HP2}
+                           after 5000 -> error(no_after) end,
+    HPAfter ! {go, Ref, run},
+    ?assertEqual(<<"/after">>, collect_body(Client, SAfter, <<>>)),
+    ?assertEqual(ok, h2_connection:verify_stream_counts(ServerConn)),
+    _ = h2:close(Client),
+    ok = h2:stop_server(Server).
+
+%% When a connection-level WINDOW_UPDATE opens room for two queued streams
+%% (Stream 1 finishing its remaining 36,865 B and Stream 2 sending its first
+%% 28,670 B), flush_send_buffers must coalesce both streams' DATA frames into
+%% a single sock_send write.
+flush_send_buffers_coalesces_across_streams() ->
+    {ok, _} = application:ensure_all_started(h2),
+    TestPid = self(),
+    Ref = make_ref(),
+    Body = crypto:strong_rand_bytes(?BIG),
+    Handler = fun(Conn, Sid, _M, _P, _H) ->
+        case Sid of 1 -> TestPid ! {sconn, Ref, Conn}; _ -> ok end,
+        ok = h2:respond(Conn, Sid, 200, [], Body)
+    end,
+    {Server, Port} = start_server(tcp, Handler),
+    {ok, Client} = connect(tcp, Port),
+    ok = h2:wait_connected(Client),
+    Host = [{<<"host">>, authority(Port)}],
+    {ok, S1} = h2:request(Client, <<"GET">>, <<"/1">>, Host),
+    {ok, S2} = h2:request(Client, <<"GET">>, <<"/2">>, Host),
+    ServerConn = receive {sconn, Ref, C} -> C after 5000 -> error(no_sconn) end,
+    1 = erlang:trace(ServerConn, true, [call]),
+    erlang:trace_pattern({h2_connection, sock_send, 2}, true, [local]),
+    {Bodies, Writes} = collect_many_with_writes(Client, ServerConn,
+                                                #{S1 => <<>>, S2 => <<>>}, #{}, []),
+    erlang:trace(ServerConn, false, [call]),
+    erlang:trace_pattern({h2_connection, sock_send, 2}, false, [local]),
+    ?assertEqual(Body, maps:get(S1, Bodies)),
+    ?assertEqual(Body, maps:get(S2, Bodies)),
+    %% At least one write carries DATA frames for both S1 and S2 together.
+    MultiStreamWrites = [W || W <- Writes,
+                              length(lists:usort(data_stream_ids(W))) >= 2],
+    ?assert(length(MultiStreamWrites) >= 1),
+    ?assertEqual(ok, h2_connection:verify_stream_counts(ServerConn)),
+    _ = h2:close(Client),
+    ok = h2:stop_server(Server).
+
+wait_mailbox_len(Pid, Min, Timeout) ->
+    Deadline = erlang:monotonic_time(millisecond) + Timeout,
+    wait_mailbox_len_loop(Pid, Min, Deadline).
+
+wait_mailbox_len_loop(Pid, Min, Deadline) ->
+    case process_info(Pid, message_queue_len) of
+        {message_queue_len, L} when L >= Min -> ok;
+        _ ->
+            case erlang:monotonic_time(millisecond) >= Deadline of
+                true  -> error({mailbox_timeout, Min});
+                false -> timer:sleep(5), wait_mailbox_len_loop(Pid, Min, Deadline)
+            end
+    end.
+
+collect_many_with_writes(_Client, ServerConn, Pending, Done, Writes)
+  when map_size(Pending) =:= 0 ->
+    {Done, lists:reverse(drain_traces(ServerConn, Writes))};
+collect_many_with_writes(Client, ServerConn, Pending, Done, Writes) ->
+    receive
+        {trace, ServerConn, call, {h2_connection, sock_send, [_S, IoData]}} ->
+            collect_many_with_writes(Client, ServerConn, Pending, Done,
+                                     [iolist_to_binary(IoData) | Writes]);
+        {h2, Client, {data, Sid, Data, true}} ->
+            Prev = maps:get(Sid, Pending),
+            collect_many_with_writes(Client, ServerConn, maps:remove(Sid, Pending),
+                                     Done#{Sid => <<Prev/binary, Data/binary>>}, Writes);
+        {h2, Client, {data, Sid, Data, false}} ->
+            Prev = maps:get(Sid, Pending),
+            collect_many_with_writes(Client, ServerConn,
+                                     Pending#{Sid := <<Prev/binary, Data/binary>>},
+                                     Done, Writes);
+        {h2, Client, _Other} ->
+            collect_many_with_writes(Client, ServerConn, Pending, Done, Writes)
+    after 15000 ->
+        error({timeout_many_writes, maps:keys(Pending)})
+    end.
+
+data_stream_ids(Bin) ->
+    [Sid || {0, _Flags, Sid, _Payload} <- frames_with_sid(Bin)].
+
+frames_with_sid(<<>>) ->
+    [];
+frames_with_sid(<<Len:24, Type:8, Flags:8, _R:1, Sid:31, Payload:Len/binary, Rest/binary>>) ->
+    [{Type, Flags, Sid, Payload} | frames_with_sid(Rest)].
 
 collect_many(_Client, Pending, Done) when map_size(Pending) =:= 0 ->
     Done;
