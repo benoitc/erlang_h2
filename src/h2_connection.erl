@@ -2541,6 +2541,12 @@ handle_send_response(From, StreamId, Status, Headers, Opts,
         {ok, #stream{response_seen_final = true}} when Status < 200 ->
             %% RFC 9110 §15.2: interim responses precede the final one.
             {keep_state, State, [{reply, From, {error, final_response_sent}}]};
+        {ok, #stream{state = StreamState, response_seen_final = true}}
+          when StreamState == open; StreamState == half_closed_remote ->
+            %% RFC 9113 §8.1: once a final (>= 200) response has been sent on a
+            %% stream, a second final response is forbidden while the stream is
+            %% still open or half_closed_remote.
+            {keep_state, State, [{reply, From, {error, final_response_sent}}]};
         {ok, #stream{state = StreamState, request_method = ReqMethod} = Stream}
           when StreamState == open; StreamState == half_closed_remote ->
             %% RFC 7540 §8.3: a CONNECT 2xx response MUST NOT carry
@@ -2779,6 +2785,12 @@ stage_respond(StreamId, Status, Headers, Body,
             %% respond/5 sends a complete response; a 1xx is interim and
             %% goes through send_response/4 (RFC 9110 §15.2).
             {reply_only, {error, informational_status}};
+        {ok, #stream{state = St, response_seen_final = true}}
+          when (St == open orelse St == half_closed_remote)
+               andalso Status =/= 101 ->
+            %% RFC 9113 §8.1: reject a second final response without touching
+            %% pending body data, response state, windows, or HPACK context.
+            {reply_only, {error, final_response_sent}};
         {ok, #stream{state = St, request_method = ReqMethod,
                      window_size = StreamWindow} = Stream}
           when (St == open orelse St == half_closed_remote)
