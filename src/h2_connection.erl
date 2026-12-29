@@ -254,6 +254,19 @@
     send_queue = gb_trees:empty() :: gb_trees:tree(pos_integer(), non_neg_integer()),
     send_queue_seq = 0 :: non_neg_integer(),
 
+    %% Pending outbound response batch (strict FIFO, zero selective receive).
+    %% Consecutive compatible `{respond, ...}' calls accumulate until the batch
+    %% hits ?GATHER_MAX_RESPONSES / ?GATHER_MAX_BYTES, any non-respond event
+    %% arrives (flushed before that event via `{next_event, ...}'), or the
+    %% mailbox-tail `flush_out_batch' message arrives. Callers wait until
+    %% sock_send succeeds; stream closures are deferred until after sock_send.
+    out_batch_io = [] :: [iodata()],
+    out_batch_bytes = 0 :: non_neg_integer(),
+    out_batch_count = 0 :: non_neg_integer(),
+    out_batch_replies = [] :: [{reply, gen_statem:from(), ok}],
+    out_batch_close_ids = [] :: [non_neg_integer()],
+    out_flush_scheduled = false :: boolean(),
+
     %% State tracking
     preface_received = false :: boolean(),
     settings_acked = false :: boolean(),
@@ -742,9 +755,12 @@ terminate(Reason, _StateName, #state{socket = Socket, transport = Transport, goa
     end,
     %% Notify owner exactly once that the connection is gone.
     PeeledReason = peel_reason(Reason),
-    %% Fail any blocking send_data/5 callers still parked on open streams so
-    %% none hang or exit with raw shutdown tuples when the connection terminates.
+    %% Fail any blocking send_data/5 callers still parked on open streams and
+    %% any callers still waiting on an unflushed outbound response batch.
     _ = fail_all_send_waiters(PeeledReason, State),
+    lists:foreach(fun({reply, From, _}) ->
+        gen_statem:reply(From, {error, PeeledReason})
+    end, lists:reverse(State#state.out_batch_replies)),
     notify_owner({h2, self(), {closed, PeeledReason}}, State),
     %% Also tell each per-stream handler so a bidi call process can clean up.
     notify_all_handlers({closed, PeeledReason}, State),
@@ -815,6 +831,13 @@ preface(EventType, Event, State) ->
 settings(enter, _OldState, State) ->
     {keep_state, State};
 
+settings({call, From}, {respond, StreamId, Status, Headers, Body}, State) ->
+    handle_respond(From, StreamId, Status, Headers, Body, State);
+settings(info, flush_out_batch, State) ->
+    handle_flush_out_batch(State);
+settings(EventType, Event, #state{out_batch_count = N} = State) when N > 0 ->
+    flush_out_batch_before_event(EventType, Event, State);
+
 settings(info, {tcp, Socket, Data}, #state{socket = Socket} = State) ->
     handle_data(settings, Data, State);
 settings(info, {ssl, Socket, Data}, #state{socket = Socket} = State) ->
@@ -883,6 +906,13 @@ connected(enter, _OldState, #state{settings_timer = Timer, waiters = Waiters,
                                       connected_notified = true}, Replies}
     end;
 
+connected({call, From}, {respond, StreamId, Status, Headers, Body}, State) ->
+    handle_respond(From, StreamId, Status, Headers, Body, State);
+connected(info, flush_out_batch, State) ->
+    handle_flush_out_batch(State);
+connected(EventType, Event, #state{out_batch_count = N} = State) when N > 0 ->
+    flush_out_batch_before_event(EventType, Event, State);
+
 connected(info, {tcp, Socket, Data}, #state{socket = Socket} = State) ->
     handle_data(connected, Data, State);
 connected(info, {ssl, Socket, Data}, #state{socket = Socket} = State) ->
@@ -928,6 +958,13 @@ goaway_sent(enter, _OldState, State) ->
     %% No drain timer (e.g. internally-triggered error GOAWAY) — close soon.
     Timer = erlang:start_timer(?CLOSE_TIMEOUT_MS, self(), close_timeout),
     {keep_state, State#state{close_timer = Timer}};
+
+goaway_sent({call, From}, {respond, StreamId, Status, Headers, Body}, State) ->
+    handle_respond(From, StreamId, Status, Headers, Body, State);
+goaway_sent(info, flush_out_batch, State) ->
+    handle_flush_out_batch(State);
+goaway_sent(EventType, Event, #state{out_batch_count = N} = State) when N > 0 ->
+    flush_out_batch_before_event(EventType, Event, State);
 
 goaway_sent(info, {tcp, Socket, Data}, #state{socket = Socket} = State) ->
     handle_data(goaway_sent, Data, State);
@@ -996,6 +1033,13 @@ goaway_sent(EventType, Event, State) ->
 
 goaway_received(enter, _OldState, State) ->
     {keep_state, State};
+
+goaway_received({call, From}, {respond, StreamId, Status, Headers, Body}, State) ->
+    handle_respond(From, StreamId, Status, Headers, Body, State);
+goaway_received(info, flush_out_batch, State) ->
+    handle_flush_out_batch(State);
+goaway_received(EventType, Event, #state{out_batch_count = N} = State) when N > 0 ->
+    flush_out_batch_before_event(EventType, Event, State);
 
 goaway_received(info, {tcp, Socket, Data}, #state{socket = Socket} = State) ->
     handle_data(goaway_received, Data, State);
@@ -2559,61 +2603,166 @@ report_peer_settings(Opts) ->
     maps:get(report_peer_settings, Opts, false) =:= true.
 
 %% Combined response: status + headers + full body in one gen_statem call and a
-%% single socket write (HEADERS coalesced with the DATA frame). When additional
-%% `{respond, ...}' calls are already queued in our mailbox, gather_responds/5
-%% drains up to ?GATHER_MAX_RESPONSES / ?GATHER_MAX_BYTES with `after 0' and
-%% flushes the batch in one sock_send (1 tls_sender call, 1 AEAD record, 1 TCP
-%% write) without adding any timer delay to single-stream requests. Anything the
-%% fast path cannot cover replies `need_fallback' and h2:respond/5 retries via
-%% the granular API. Validation mirrors handle_send_response exactly.
+%% single socket write (HEADERS coalesced with DATA). Consecutive compatible
+%% `{respond, ...}' calls accumulate in #state.out_batch_* in exact FIFO order
+%% (no selective receive) and flush in one sock_send when the batch reaches
+%% ?GATHER_MAX_RESPONSES / ?GATHER_MAX_BYTES, when any non-respond event
+%% arrives, or when the mailbox-tail `flush_out_batch' message is processed.
+%% Callers receive `ok' only after sock_send succeeds. Anything the fast path
+%% cannot cover replies `need_fallback' and h2:respond/5 retries via the
+%% granular API. Validation mirrors handle_send_response exactly.
 handle_respond(From, StreamId, Status, Headers, Body, #state{mode = server} = State) ->
     case stage_respond(StreamId, Status, Headers, Body, State) of
-        {staged, IoData, WireBytes, State1} ->
-            {IoAcc, Replies, StateN} =
-                gather_responds(1, WireBytes, [IoData], [{reply, From, ok}], State1),
-            BatchIo = case IoAcc of
-                [Single] -> Single;
-                _        -> lists:reverse(IoAcc)
-            end,
-            case sock_send(StateN, BatchIo) of
-                ok ->
-                    {keep_state, StateN, lists:reverse(Replies)};
-                {error, Reason} ->
-                    ErrReplies = [case R of
-                        {reply, F, ok} -> {reply, F, {error, Reason}};
-                        Other          -> Other
-                    end || R <- lists:reverse(Replies)],
-                    {stop_and_reply, {shutdown, {send_failed, Reason}},
-                     ErrReplies, fail_all_send_waiters(Reason, StateN)}
-            end;
+        {staged, IoData, WireBytes, ClosedSid, State1} ->
+            enqueue_out_batch(From, StreamId, Status, Headers, Body,
+                              IoData, WireBytes, ClosedSid, State, State1);
         {reply_only, Reply} ->
-            {keep_state, State, [{reply, From, Reply}]}
+            case flush_out_batch(State) of
+                {ok, State1, BatchReplies} ->
+                    {keep_state, State1, BatchReplies ++ [{reply, From, Reply}]};
+                {error, Reason, ErrReplies, State1} ->
+                    {stop_and_reply, {shutdown, {send_failed, Reason}},
+                     ErrReplies ++ [{reply, From, Reply}], State1}
+            end
     end;
 handle_respond(From, _StreamId, _Status, _Headers, _Body, State) ->
-    {keep_state, State, [{reply, From, {error, not_server}}]}.
+    case flush_out_batch(State) of
+        {ok, State1, BatchReplies} ->
+            {keep_state, State1, BatchReplies ++ [{reply, From, {error, not_server}}]};
+        {error, Reason, ErrReplies, State1} ->
+            {stop_and_reply, {shutdown, {send_failed, Reason}},
+             ErrReplies ++ [{reply, From, {error, not_server}}], State1}
+    end.
 
-gather_responds(Count, Bytes, IoAcc, Replies, State)
-  when Count >= ?GATHER_MAX_RESPONSES; Bytes >= ?GATHER_MAX_BYTES ->
-    {IoAcc, Replies, State};
-gather_responds(Count, Bytes, IoAcc, Replies, State) ->
-    receive
-        {'$gen_call', From, {respond, StreamId, Status, Headers, Body}} ->
-            case stage_respond(StreamId, Status, Headers, Body, State) of
-                {staged, IoData, WireBytes, State1} ->
-                    gather_responds(Count + 1, Bytes + WireBytes,
-                                    [IoData | IoAcc],
-                                    [{reply, From, ok} | Replies],
-                                    State1);
+%% Add a staged response to the pending outbound batch, enforcing both the
+%% response-count cap (?GATHER_MAX_RESPONSES) and byte budget (?GATHER_MAX_BYTES).
+%% If appending this response to an existing non-empty batch would exceed the
+%% byte budget, flush the earlier batch first and re-stage this response on the
+%% flushed state so no oversized multi-response batch is formed while an
+%% individual large response still makes immediate progress.
+enqueue_out_batch(From, StreamId, Status, Headers, Body,
+                  _IoData, WireBytes, _ClosedSid,
+                  #state{out_batch_count = Count, out_batch_bytes = Bytes} = OrigState,
+                  _State1)
+  when Count > 0, Bytes + WireBytes > ?GATHER_MAX_BYTES ->
+    case flush_out_batch(OrigState) of
+        {ok, FlushedState, PrevReplies} ->
+            case stage_respond(StreamId, Status, Headers, Body, FlushedState) of
+                {staged, Io2, Wire2, Closed2, State2} ->
+                    State3 = append_out_batch(From, Io2, Wire2, Closed2, State2),
+                    case should_flush_now(State3) of
+                        true ->
+                            case flush_out_batch(State3) of
+                                {ok, State4, MoreReplies} ->
+                                    {keep_state, State4, PrevReplies ++ MoreReplies};
+                                {error, Reason, ErrReplies, State4} ->
+                                    {stop_and_reply, {shutdown, {send_failed, Reason}},
+                                     PrevReplies ++ ErrReplies, State4}
+                            end;
+                        false ->
+                            {keep_state, schedule_out_flush(State3), PrevReplies}
+                    end;
                 {reply_only, Reply} ->
-                    {IoAcc, [{reply, From, Reply} | Replies], State}
-            end
-    after 0 ->
-        {IoAcc, Replies, State}
+                    {keep_state, FlushedState, PrevReplies ++ [{reply, From, Reply}]}
+            end;
+        {error, Reason, ErrReplies, StateErr} ->
+            {stop_and_reply, {shutdown, {send_failed, Reason}},
+             ErrReplies ++ [{reply, From, {error, Reason}}], StateErr}
+    end;
+enqueue_out_batch(From, _StreamId, _Status, _Headers, _Body,
+                  IoData, WireBytes, ClosedSid, _OrigState, State1) ->
+    State2 = append_out_batch(From, IoData, WireBytes, ClosedSid, State1),
+    case should_flush_now(State2) of
+        true ->
+            case flush_out_batch(State2) of
+                {ok, State3, Replies} ->
+                    {keep_state, State3, Replies};
+                {error, Reason, ErrReplies, State3} ->
+                    {stop_and_reply, {shutdown, {send_failed, Reason}}, ErrReplies, State3}
+            end;
+        false ->
+            {keep_state, schedule_out_flush(State2)}
+    end.
+
+append_out_batch(From, IoData, WireBytes, ClosedSid,
+                 #state{out_batch_io = IoAcc, out_batch_bytes = Bytes,
+                        out_batch_count = Count, out_batch_replies = Replies,
+                        out_batch_close_ids = CloseIds} = State) ->
+    CloseIds1 = case ClosedSid of
+        undefined -> CloseIds;
+        Sid       -> [Sid | CloseIds]
+    end,
+    State#state{
+        out_batch_io = [IoData | IoAcc],
+        out_batch_bytes = Bytes + WireBytes,
+        out_batch_count = Count + 1,
+        out_batch_replies = [{reply, From, ok} | Replies],
+        out_batch_close_ids = CloseIds1
+    }.
+
+should_flush_now(#state{out_batch_count = Count, out_batch_bytes = Bytes}) ->
+    Count >= ?GATHER_MAX_RESPONSES orelse Bytes >= ?GATHER_MAX_BYTES.
+
+schedule_out_flush(#state{out_flush_scheduled = true} = State) ->
+    State;
+schedule_out_flush(State) ->
+    self() ! flush_out_batch,
+    State#state{out_flush_scheduled = true}.
+
+handle_flush_out_batch(#state{out_batch_count = 0} = State) ->
+    {keep_state, State#state{out_flush_scheduled = false}};
+handle_flush_out_batch(State) ->
+    case flush_out_batch(State#state{out_flush_scheduled = false}) of
+        {ok, State1, Replies} ->
+            {keep_state, State1, Replies};
+        {error, Reason, ErrReplies, State1} ->
+            {stop_and_reply, {shutdown, {send_failed, Reason}}, ErrReplies, State1}
+    end.
+
+flush_out_batch_before_event(EventType, Event, State) ->
+    case flush_out_batch(State) of
+        {ok, State1, Replies} ->
+            {keep_state, State1, Replies ++ [{next_event, EventType, Event}]};
+        {error, Reason, ErrReplies, State1} ->
+            AllReplies = case EventType of
+                {call, From} -> ErrReplies ++ [{reply, From, {error, Reason}}];
+                _            -> ErrReplies
+            end,
+            {stop_and_reply, {shutdown, {send_failed, Reason}}, AllReplies, State1}
+    end.
+
+flush_out_batch(#state{out_batch_count = 0} = State) ->
+    {ok, State, []};
+flush_out_batch(#state{out_batch_io = IoAcc,
+                       out_batch_replies = RepliesAcc,
+                       out_batch_close_ids = CloseIds} = State) ->
+    BatchIo = case IoAcc of
+        [Single] -> Single;
+        _        -> lists:reverse(IoAcc)
+    end,
+    State0 = State#state{
+        out_batch_io = [],
+        out_batch_bytes = 0,
+        out_batch_count = 0,
+        out_batch_replies = [],
+        out_batch_close_ids = []
+    },
+    case sock_send(State0, BatchIo) of
+        ok ->
+            State1 = lists:foldl(fun(Sid, Acc) ->
+                close_stream(Sid, end_stream, Acc)
+            end, State0, lists:reverse(CloseIds)),
+            {ok, State1, lists:reverse(RepliesAcc)};
+        {error, Reason} ->
+            ErrReplies = [{reply, From, {error, Reason}}
+                          || {reply, From, _} <- lists:reverse(RepliesAcc)],
+            {error, Reason, ErrReplies, fail_all_send_waiters(Reason, State0)}
     end.
 
 %% Stage one fast-path response without touching the socket yet: validate,
 %% HPACK-encode (advancing encode_context in wire order), build frame iodata,
-%% and advance stream/window state. Returns `{staged, IoData, WireBytes, State1}'
+%% and advance stream/window state (deferring close_stream side effects until
+%% sock_send succeeds). Returns `{staged, IoData, WireBytes, ClosedSid, State1}'
 %% or `{reply_only, Reply}' (leaving State and encode_context untouched).
 stage_respond(StreamId, Status, Headers, Body,
               #state{streams = Streams, encode_context = EncCtx,
@@ -2647,10 +2796,10 @@ stage_respond(StreamId, Status, Headers, Body,
                         NoContent orelse BodySize =:= 0 ->
                             {IoData, WireBytes} =
                                 end_stream_header_block_iodata(StreamId, HeaderBlock, MaxFrameSize),
-                            State1 = commit_respond(
+                            {ClosedSid, State1} = stage_complete_respond(
                                 StreamId, Stream#stream{no_content_sent = NoContent},
                                 AllHeaders, EncCtx1, St, 0, State),
-                            {staged, IoData, WireBytes, State1};
+                            {staged, IoData, WireBytes, ClosedSid, State1};
                         %% Coalesce HEADERS + every flow-control-ready DATA
                         %% frame into one write (up to ?MAX_COALESCED_BODY_BYTES),
                         %% and buffer any flow-control-blocked remainder right
@@ -2665,9 +2814,10 @@ stage_respond(StreamId, Status, Headers, Body,
                                 ToSend =:= BodySize ->
                                     IoData = [HdrPrefix, HeaderBlock
                                               | data_frames(StreamId, Body, MaxFrameSize, true)],
-                                    State1 = commit_respond(
+                                    {ClosedSid, State1} = stage_complete_respond(
                                         StreamId, Stream, AllHeaders, EncCtx1, St, BodySize, State),
-                                    {staged, IoData, HdrLen + 9 + BodySize + 9, State1};
+                                    WireBytes = HdrLen + 9 + data_frames_wire_bytes(BodySize, MaxFrameSize),
+                                    {staged, IoData, WireBytes, ClosedSid, State1};
                                 ToSend > 0 ->
                                     <<SendData:ToSend/binary, Remaining/binary>> = Body,
                                     IoData = [HdrPrefix, HeaderBlock
@@ -2685,7 +2835,8 @@ stage_respond(StreamId, Status, Headers, Body,
                                             encode_context = EncCtx1,
                                             conn_window_size = ConnWindow - ToSend
                                         }),
-                                    {staged, IoData, HdrLen + 9 + ToSend + 9, State1};
+                                    WireBytes = HdrLen + 9 + data_frames_wire_bytes(ToSend, MaxFrameSize),
+                                    {staged, IoData, WireBytes, undefined, State1};
                                 true ->
                                     %% Peer window is currently 0: write HEADERS now
                                     %% and queue the full body for WINDOW_UPDATE.
@@ -2698,7 +2849,7 @@ stage_respond(StreamId, Status, Headers, Body,
                                     State1 = enqueue_send(
                                         StreamId, Stream1,
                                         State#state{encode_context = EncCtx1}),
-                                    {staged, [HdrPrefix, HeaderBlock], HdrLen + 9, State1}
+                                    {staged, [HdrPrefix, HeaderBlock], HdrLen + 9, undefined, State1}
                             end;
                         %% Oversized headers (>MaxFrameSize) or body (>MAX_SEND_BUFFER_BYTES):
                         %% let the granular path emit CONTINUATION frames or report
@@ -2715,20 +2866,38 @@ stage_respond(StreamId, Status, Headers, Body,
             {reply_only, {error, unknown_stream}}
     end.
 
-%% Commit the post-send stream/window state for a completed respond/5. BodySize
-%% is 0 for headers-only responses. Matches the open->half_closed_local /
-%% half_closed_remote->closed transition used by the granular send path.
-commit_respond(StreamId, #stream{window_size = StreamWindow} = Stream,
-               AllHeaders, EncCtx1, OldState, BodySize,
-               #state{conn_window_size = ConnWindow} = State) ->
-    NewSt = after_local_end(OldState),
-    Stream1 = Stream#stream{response_headers = AllHeaders, state = NewSt,
+%% Exact wire byte count for DATA frames emitted by data_frames/4 for a
+%% non-empty payload of Size bytes chunked at MaxFrameSize (9-byte header per
+%% DATA frame).
+data_frames_wire_bytes(0, _MaxFrameSize) ->
+    0;
+data_frames_wire_bytes(Size, MaxFrameSize) ->
+    NumFrames = (Size + MaxFrameSize - 1) div MaxFrameSize,
+    Size + NumFrames * 9.
+
+%% Stage stream/window updates for a completed respond/5 without triggering
+%% close_stream / maybe_drained / stream_available before sock_send succeeds.
+%% Keeping the staged stream in `half_closed_local' preserves exact active
+%% stream counts and rejects any duplicate respond/5 in the same batch; when
+%% the stream also ended remotely (`half_closed_remote'), flush_out_batch runs
+%% `close_stream(StreamId, end_stream, ...)' immediately after sock_send == ok.
+stage_complete_respond(StreamId, #stream{window_size = StreamWindow} = Stream,
+                       AllHeaders, EncCtx1, OldState, BodySize,
+                       #state{streams = Streams, conn_window_size = ConnWindow} = State) ->
+    ClosedSid = case after_local_end(OldState) of
+        closed -> StreamId;
+        _      -> undefined
+    end,
+    Stream1 = Stream#stream{response_headers = AllHeaders,
+                            state = half_closed_local,
                             response_seen_final = true,
                             window_size = StreamWindow - BodySize},
-    State0 = put_stream(StreamId, Stream1, State),
-    State1 = State0#state{encode_context = EncCtx1,
-                          conn_window_size = ConnWindow - BodySize},
-    close_if_ended(StreamId, NewSt, State1).
+    State1 = State#state{
+        streams = maps:put(StreamId, Stream1, Streams),
+        encode_context = EncCtx1,
+        conn_window_size = ConnWindow - BodySize
+    },
+    {ClosedSid, State1}.
 
 end_stream_header_block_iodata(StreamId, HeaderBlock, MaxFrameSize) ->
     Len = byte_size(HeaderBlock),
@@ -3250,8 +3419,6 @@ handle_stream_call(From, {send_response, StreamId, Status, Headers}, State) ->
     handle_send_response(From, StreamId, Status, Headers, State);
 handle_stream_call(From, {send_response, StreamId, Status, Headers, Opts}, State) ->
     handle_send_response(From, StreamId, Status, Headers, Opts, State);
-handle_stream_call(From, {respond, StreamId, Status, Headers, Body}, State) ->
-    handle_respond(From, StreamId, Status, Headers, Body, State);
 handle_stream_call(From, {send_trailers, StreamId, Trailers}, State) ->
     after_response_gate(From, StreamId, State, fun() ->
         handle_send_trailers(From, StreamId, Trailers, State)
