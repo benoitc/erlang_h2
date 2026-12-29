@@ -96,7 +96,7 @@ Section names are the banner comments in `src/h2_connection.erl`.
 | Limits against a hostile peer | the macros at the top of `h2_connection`, `sent_rst/3`, `bump_flood_counter/2` | `h2_made_you_reset_tests`, `h2_settings_flood_tests`, `h2_robustness_SUITE` |
 | GOAWAY and shutdown | `h2_connection`: goaway_sent, goaway_received, closing | `h2_goaway_drain_tests`, `h2_goaway_cancel_tests`, `h2_goaway_interop_SUITE`, `h2_tls_close_tests` |
 | Frame layout and frame-level validation | `src/h2_frame.erl` | in-module tests, `h2_prop_tests` |
-| Header compression | `src/h2_hpack.erl` | `h2_hpack_compliance_tests`, `h2_prop_tests` |
+| Header compression | `src/h2_hpack.erl` | `h2_hpack_compliance_tests`, `h2_hpack_table_size_tests`, `h2_prop_tests` |
 | Capsules and extension settings | `src/h2_capsule.erl`, `src/h2_varint.erl`, `src/h2_settings.erl` | in-module tests, `h2_ext_settings_tests`, `h2_report_peer_settings_tests` |
 
 ## If you want to...

@@ -33,7 +33,7 @@
 ### HPACK (RFC 7541)
 
 - Static table (61 entries), dynamic table (FIFO eviction), Huffman coding, variable-length integer encoding.
-- `SETTINGS_HEADER_TABLE_SIZE` propagated to both encoders; decoder enforces that any size update is `≤` the peer-advertised cap and that size updates appear only at the start of a header block.
+- `SETTINGS_HEADER_TABLE_SIZE` propagated to both encoders; the encoder emits the mandatory Dynamic Table Size Update(s) at the start of the next header block when the peer changes the table size (RFC 7541 §4.2, §6.3), and the decoder enforces that any size update is `≤` the peer-advertised cap and appears only at the start of a header block.
 - Huffman decoder is a table-driven 8-bit state machine (one tuple lookup per input byte); it rejects an embedded EOS symbol and rejects padding that isn't strictly a prefix of `11…1`.
 - Dynamic table is a map keyed by insertion sequence, so indexed lookup/insert/eviction are O(1); the encoder static-table lookup is an O(1) precomputed map.
 - Encode and decode tables are precomputed, shared (`persistent_term`), and initialized at module load.

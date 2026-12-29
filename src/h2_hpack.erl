@@ -47,7 +47,18 @@
     %% RFC 7541 §4.3: peer-advertised cap (SETTINGS_HEADER_TABLE_SIZE on
     %% the wire). Decoder must reject any received size update larger
     %% than this with a COMPRESSION_ERROR. Defaults to the spec default.
-    peer_max_table_size = ?DEFAULT_HEADER_TABLE_SIZE :: non_neg_integer()
+    peer_max_table_size = ?DEFAULT_HEADER_TABLE_SIZE :: non_neg_integer(),
+    %% RFC 7541 §4.2, §6.3 (encoder side): pending Dynamic Table Size Update(s)
+    %% to emit at the beginning of the next encoded header block after
+    %% set_max_table_size/2 changes max_table_size:
+    %%   none              -> no pending change (hot path)
+    %%   {grow_from, Orig} -> only increased above Orig; emit [max_table_size]
+    %%                        (returns to none if reduced back to Orig)
+    %%   {min_seen, Min}   -> decreased to at least Min; emit [Min] or
+    %%                        [Min, max_table_size] if later increased
+    encoder_size_update = none :: none
+                                | {grow_from, non_neg_integer()}
+                                | {min_seen, non_neg_integer()}
 }).
 
 -type context() :: #hpack_context{}.
@@ -132,10 +143,36 @@ new_context(MaxTableSize) ->
     #hpack_context{max_table_size = MaxTableSize}.
 
 %% @doc Set the maximum dynamic table size.
+%%
+%% RFC 7541 §4.2, §6.3: any change is tracked so the next `encode/2' call emits
+%% the required Dynamic Table Size Update(s) at the start of the header block
+%% (the smallest size reached since the last block, followed by the final size
+%% if larger).
 -spec set_max_table_size(non_neg_integer(), context()) -> context().
-set_max_table_size(Size, Ctx) ->
-    Ctx1 = Ctx#hpack_context{max_table_size = Size},
-    evict_to_fit(0, Ctx1).
+set_max_table_size(Size, #hpack_context{max_table_size = Size} = Ctx) ->
+    Ctx;
+set_max_table_size(Size, #hpack_context{max_table_size = OldSize,
+                                        encoder_size_update = Pending} = Ctx) ->
+    NextPending = next_encoder_size_update(Pending, OldSize, Size),
+    apply_table_size(Size, Ctx#hpack_context{encoder_size_update = NextPending}).
+
+next_encoder_size_update(none, OldSize, NewSize) when NewSize < OldSize ->
+    {min_seen, NewSize};
+next_encoder_size_update(none, OldSize, _NewSize) ->
+    {grow_from, OldSize};
+next_encoder_size_update({grow_from, Orig}, _OldSize, NewSize) when NewSize =:= Orig ->
+    none;
+next_encoder_size_update({grow_from, Orig}, _OldSize, NewSize) when NewSize < Orig ->
+    {min_seen, NewSize};
+next_encoder_size_update({grow_from, Orig}, _OldSize, _NewSize) ->
+    {grow_from, Orig};
+next_encoder_size_update({min_seen, Min}, _OldSize, NewSize) ->
+    {min_seen, min(Min, NewSize)}.
+
+%% Internal: update max_table_size and evict entries without scheduling an
+%% outbound encoder size update (used when decoding a peer's size update).
+apply_table_size(Size, Ctx) ->
+    evict_to_fit(0, Ctx#hpack_context{max_table_size = Size}).
 
 %% @doc Get the maximum dynamic table size.
 -spec get_max_table_size(context()) -> non_neg_integer().
@@ -191,8 +228,24 @@ build_static_indices(Table) ->
 
 %% @doc Encode a list of headers.
 -spec encode(headers(), context()) -> {binary(), context()}.
+encode(Headers, #hpack_context{encoder_size_update = none} = Ctx) ->
+    encode_headers(Headers, Ctx, <<>>);
 encode(Headers, Ctx) ->
-    encode_headers(Headers, Ctx, <<>>).
+    {Prefix, Ctx1} = emit_encoder_size_updates(Ctx),
+    encode_headers(Headers, Ctx1, Prefix).
+
+%% RFC 7541 §4.2, §6.3: emit pending Dynamic Table Size Update instruction(s)
+%% (001 prefix + 5-bit integer) at the start of the header block.
+emit_encoder_size_updates(#hpack_context{max_table_size = Max,
+                                         encoder_size_update = {min_seen, Min}} = Ctx)
+  when Min < Max ->
+    MinBin = encode_integer(Min, 5, 2#001),
+    MaxBin = encode_integer(Max, 5, 2#001),
+    {<<MinBin/binary, MaxBin/binary>>,
+     Ctx#hpack_context{encoder_size_update = none}};
+emit_encoder_size_updates(#hpack_context{max_table_size = Max} = Ctx) ->
+    {encode_integer(Max, 5, 2#001),
+     Ctx#hpack_context{encoder_size_update = none}}.
 
 encode_headers([], Ctx, Acc) ->
     {Acc, Ctx};
@@ -220,6 +273,11 @@ encode_header(Name, Value, Ctx) ->
 encode_indexed(Index) ->
     encode_integer(Index, 7, 2#1).
 
+encode_literal_indexed(NameIndex, Value, #hpack_context{max_table_size = 0} = Ctx) ->
+    %% RFC 7541 §6.2.2: Literal without Indexing when dynamic table is disabled.
+    IndexBin = encode_integer(NameIndex, 4, 2#0000),
+    ValueBin = encode_string(Value),
+    {<<IndexBin/binary, ValueBin/binary>>, Ctx};
 encode_literal_indexed(NameIndex, Value, Ctx) ->
     IndexBin = encode_integer(NameIndex, 6, 2#01),
     ValueBin = encode_string(Value),
@@ -227,6 +285,11 @@ encode_literal_indexed(NameIndex, Value, Ctx) ->
     Ctx1 = add_to_dynamic_table(lookup_name(NameIndex, Ctx), Value, Ctx),
     {Encoded, Ctx1}.
 
+encode_literal_new(Name, Value, #hpack_context{max_table_size = 0} = Ctx) ->
+    %% RFC 7541 §6.2.2: Literal without Indexing, new name.
+    NameBin = encode_string(Name),
+    ValueBin = encode_string(Value),
+    {<<0, NameBin/binary, ValueBin/binary>>, Ctx};
 encode_literal_new(Name, Value, Ctx) ->
     IndexBin = encode_integer(0, 6, 2#01),
     NameBin = encode_string(Name),
@@ -328,7 +391,7 @@ decode_headers(<<2#001:3, _/bits>> = Bin, Ctx, Acc, HasOther) ->
                     %% maximum is a COMPRESSION_ERROR.
                     {error, size_update_exceeds_peer_max};
                 {ok, Size, Rest} ->
-                    Ctx1 = set_max_table_size(Size, Ctx),
+                    Ctx1 = apply_table_size(Size, Ctx),
                     Ctx2 = Ctx1#hpack_context{pending_size_update = false},
                     decode_headers(Rest, Ctx2, Acc, false);
                 {error, _} = Err ->

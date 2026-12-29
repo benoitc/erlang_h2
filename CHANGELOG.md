@@ -2,6 +2,19 @@
 
 All notable changes to `h2` are documented here. This project follows [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Fixed
+
+- When a peer changed its advertised HPACK header table size (for example,
+  proxies and CDNs that disable the dynamic table by setting it to zero, or
+  peers that raise it above the default 4096 bytes), `h2` updated its local
+  table without signaling the change in the next header block, causing strict
+  peers to close the connection with `COMPRESSION_ERROR` (RFC 7541 §4.2, §6.3).
+  The encoder now emits the required dynamic table size update instructions at
+  the beginning of the next header block, including both the smallest and final
+  sizes when multiple changes occur before the next block.
+
 ## [0.21.0] - 2026-12-29
 
 ### Added
