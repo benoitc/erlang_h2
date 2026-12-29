@@ -2867,86 +2867,119 @@ stage_respond(StreamId, Status, Headers, Body,
                 {error, _} = Err ->
                     {reply_only, Err};
                 ok ->
-                    {HeaderBlock, EncCtx1} = h2_hpack:encode(AllHeaders, EncCtx),
                     NoContent = h2_headers:no_content_status(ReqMethod, Status),
-                    HdrLen = byte_size(HeaderBlock),
-                    HeadersFit = HdrLen =< MaxFrameSize,
                     BodySize = byte_size(Body),
                     if
-                        %% Headers-only end-of-stream (no-content response,
-                        %% whose body is dropped, or empty body). Handles
-                        %% CONTINUATION frames when HdrLen > MaxFrameSize.
-                        NoContent orelse BodySize =:= 0 ->
-                            {IoData, WireBytes} =
-                                end_stream_header_block_iodata(StreamId, HeaderBlock, MaxFrameSize),
-                            {ClosedSid, State1} = stage_complete_respond(
-                                StreamId, Stream#stream{no_content_sent = NoContent},
-                                AllHeaders, EncCtx1, St, 0, State),
-                            {staged, IoData, WireBytes, ClosedSid, State1};
-                        %% Coalesce HEADERS + every flow-control-ready DATA
-                        %% frame into one write (up to ?MAX_COALESCED_BODY_BYTES),
-                        %% and buffer any flow-control-blocked remainder right
-                        %% here (bounded by ?MAX_SEND_BUFFER_BYTES) instead of
-                        %% falling back to two extra calls + double HPACK encode.
-                        HeadersFit andalso BodySize =< ?MAX_SEND_BUFFER_BYTES ->
-                            Available = max(0, min(ConnWindow, StreamWindow)),
-                            ToSend = min(min(Available, ?MAX_COALESCED_BODY_BYTES), BodySize),
-                            HdrPrefix = <<HdrLen:24, ?HEADERS:8, ?FLAG_END_HEADERS:8,
-                                          0:1, StreamId:31>>,
-                            if
-                                ToSend =:= BodySize ->
-                                    IoData = [HdrPrefix, HeaderBlock
-                                              | data_frames(StreamId, Body, MaxFrameSize, true)],
-                                    {ClosedSid, State1} = stage_complete_respond(
-                                        StreamId, Stream, AllHeaders, EncCtx1, St, BodySize, State),
-                                    WireBytes = HdrLen + 9 + data_frames_wire_bytes(BodySize, MaxFrameSize),
-                                    {staged, IoData, WireBytes, ClosedSid, State1};
-                                ToSend > 0 ->
-                                    <<SendData:ToSend/binary, Remaining/binary>> = Body,
-                                    IoData = [HdrPrefix, HeaderBlock
-                                              | data_frames(StreamId, SendData, MaxFrameSize, false)],
-                                    Stream1 = Stream#stream{
-                                        response_headers = AllHeaders,
-                                        response_seen_final = true,
-                                        window_size = StreamWindow - ToSend,
-                                        send_buffer = Remaining,
-                                        pending_end_stream = true
-                                    },
-                                    State1 = enqueue_send(
-                                        StreamId, Stream1,
-                                        State#state{
-                                            encode_context = EncCtx1,
-                                            conn_window_size = ConnWindow - ToSend
-                                        }),
-                                    WireBytes = HdrLen + 9 + data_frames_wire_bytes(ToSend, MaxFrameSize),
-                                    {staged, IoData, WireBytes, undefined, State1};
-                                true ->
-                                    %% Peer window is currently 0: write HEADERS now
-                                    %% and queue the full body for WINDOW_UPDATE.
-                                    Stream1 = Stream#stream{
-                                        response_headers = AllHeaders,
-                                        response_seen_final = true,
-                                        send_buffer = Body,
-                                        pending_end_stream = true
-                                    },
-                                    State1 = enqueue_send(
-                                        StreamId, Stream1,
-                                        State#state{encode_context = EncCtx1}),
-                                    {staged, [HdrPrefix, HeaderBlock], HdrLen + 9, undefined, State1}
-                            end;
-                        %% Oversized headers (>MaxFrameSize) or body (>MAX_SEND_BUFFER_BYTES):
-                        %% let the granular path emit CONTINUATION frames or report
-                        %% send_buffer_full. Drop EncCtx1 so the dynamic table is only
-                        %% updated once, by the fallback encode.
+                        %% Reject bodies exceeding the per-stream send buffer cap
+                        %% atomically BEFORE HPACK encoding or writing HEADERS,
+                        %% so no orphan 200 HEADERS leak onto the wire and the
+                        %% caller can recover cleanly (e.g. granular chunking).
+                        not NoContent andalso BodySize > ?MAX_SEND_BUFFER_BYTES ->
+                            {reply_only, {error, send_buffer_full}};
                         true ->
-                            {reply_only, need_fallback}
+                            {HeaderBlock, EncCtx1} = h2_hpack:encode(AllHeaders, EncCtx),
+                            HdrLen = byte_size(HeaderBlock),
+                            HeadersFit = HdrLen =< MaxFrameSize,
+                            if
+                                %% Headers-only end-of-stream (no-content response,
+                                %% whose body is dropped, or empty body). Handles
+                                %% CONTINUATION frames when HdrLen > MaxFrameSize.
+                                NoContent orelse BodySize =:= 0 ->
+                                    {IoData, WireBytes} =
+                                        end_stream_header_block_iodata(
+                                            StreamId, HeaderBlock, MaxFrameSize),
+                                    {ClosedSid, State1} = stage_complete_respond(
+                                        StreamId, Stream#stream{no_content_sent = NoContent},
+                                        AllHeaders, EncCtx1, St, 0, State),
+                                    {staged, IoData, WireBytes, ClosedSid, State1};
+                                %% Coalesce HEADERS + every flow-control-ready DATA
+                                %% frame into one write (up to ?MAX_COALESCED_BODY_BYTES),
+                                %% and buffer any flow-control-blocked remainder right
+                                %% here (bounded by ?MAX_SEND_BUFFER_BYTES) instead of
+                                %% falling back to two extra calls + double HPACK encode.
+                                HeadersFit ->
+                                    Available = max(0, min(ConnWindow, StreamWindow)),
+                                    ToSend = min(min(Available, ?MAX_COALESCED_BODY_BYTES), BodySize),
+                                    HdrPrefix = <<HdrLen:24, ?HEADERS:8, ?FLAG_END_HEADERS:8,
+                                                  0:1, StreamId:31>>,
+                                    if
+                                        ToSend =:= BodySize ->
+                                            IoData = [HdrPrefix, HeaderBlock
+                                                      | data_frames(StreamId, Body, MaxFrameSize, true)],
+                                            {ClosedSid, State1} = stage_complete_respond(
+                                                StreamId, Stream, AllHeaders, EncCtx1, St,
+                                                BodySize, State),
+                                            WireBytes = HdrLen + 9
+                                                        + data_frames_wire_bytes(BodySize, MaxFrameSize),
+                                            {staged, IoData, WireBytes, ClosedSid, State1};
+                                        ToSend > 0 ->
+                                            <<SendData:ToSend/binary, Remaining/binary>> = Body,
+                                            IoData = [HdrPrefix, HeaderBlock
+                                                      | data_frames(StreamId, SendData,
+                                                                    MaxFrameSize, false)],
+                                            Stream1 = Stream#stream{
+                                                response_headers = AllHeaders,
+                                                response_seen_final = true,
+                                                window_size = StreamWindow - ToSend,
+                                                send_buffer = Remaining,
+                                                pending_end_stream = true
+                                            },
+                                            State1 = enqueue_send(
+                                                StreamId, Stream1,
+                                                State#state{
+                                                    encode_context = EncCtx1,
+                                                    conn_window_size = ConnWindow - ToSend
+                                                }),
+                                            WireBytes = HdrLen + 9
+                                                        + data_frames_wire_bytes(ToSend, MaxFrameSize),
+                                            {staged, IoData, WireBytes, undefined, State1};
+                                        true ->
+                                            %% Peer window is currently 0: write HEADERS now
+                                            %% and queue the full body for WINDOW_UPDATE.
+                                            Stream1 = Stream#stream{
+                                                response_headers = AllHeaders,
+                                                response_seen_final = true,
+                                                send_buffer = Body,
+                                                pending_end_stream = true
+                                            },
+                                            State1 = enqueue_send(
+                                                StreamId, Stream1,
+                                                State#state{encode_context = EncCtx1}),
+                                            {staged, [HdrPrefix, HeaderBlock], HdrLen + 9,
+                                             undefined, State1}
+                                    end;
+                                %% Oversized headers (>MaxFrameSize) with BodySize =<
+                                %% MAX_SEND_BUFFER_BYTES: let the granular path emit
+                                %% CONTINUATION frames and send Body. Drop EncCtx1 so
+                                %% the dynamic table is updated once by the fallback.
+                                true ->
+                                    {reply_only, need_fallback}
+                            end
                     end
             end;
         {ok, #stream{state = St, request_method = <<"CONNECT">>}}
           when St == open; St == half_closed_remote ->
-            %% CONNECT tunnel promotion and banned-header checks live on the
-            %% granular path.
-            {reply_only, need_fallback};
+            %% Preserve CONNECT error precedence (banned tunnel header ->
+            %% check_outbound -> atomic send_buffer_full before promoting to
+            %% tunnel or committing headers).
+            IsTunnel = Status >= 200 andalso Status < 300,
+            AllHeaders = [{<<":status">>, integer_to_binary(Status)}
+                          | h2_headers:outbound_response_headers(Status, Headers)],
+            Checked = case IsTunnel andalso
+                           h2_headers:has_banned_tunnel_header(Headers) of
+                true  -> {error, banned_header_in_tunnel_response};
+                false -> check_outbound(response, AllHeaders, State)
+            end,
+            case Checked of
+                {error, _} = Err ->
+                    {reply_only, Err};
+                ok ->
+                    NoContent = h2_headers:no_content_status(<<"CONNECT">>, Status),
+                    case not NoContent andalso byte_size(Body) > ?MAX_SEND_BUFFER_BYTES of
+                        true  -> {reply_only, {error, send_buffer_full}};
+                        false -> {reply_only, need_fallback}
+                    end
+            end;
         {ok, _} ->
             {reply_only, {error, invalid_stream_state}};
         error ->
@@ -4815,10 +4848,11 @@ failed_response_batch_followed_by_fallback_test() ->
         {keep_state, S2} = handle_respond(From1, 1, 200, [], <<"ok1">>, S1),
         ?assertEqual(1, S2#state.out_batch_count),
         ?assertEqual([], h2_fault_transport:writes(FaultSock)),
-        %% Follow with an oversized body on S3 (triggers need_fallback + flush).
-        BigBody = binary:copy(<<$x>>, ?MAX_SEND_BUFFER_BYTES + 1),
+        %% Follow with an oversized header block (> peer_max_frame_size) on S3
+        %% (triggers need_fallback + flush of S1's failing batch).
+        BigHdr = [{<<"x-big">>, binary:copy(<<$h>>, 30000)}],
         {stop_and_reply, {shutdown, {send_failed, closed}}, Replies, _S3} =
-            handle_respond(From3, 3, 200, [], BigBody, S2),
+            handle_respond(From3, 3, 200, BigHdr, <<"body">>, S2),
         ?assertEqual([{reply, From1, {error, closed}},
                       {reply, From3, {error, closed}}], Replies),
         ?assertEqual(1, length(h2_fault_transport:writes(FaultSock)))

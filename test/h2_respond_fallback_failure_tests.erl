@@ -19,7 +19,7 @@ fallback_failure_test_() ->
     {setup,
      fun() -> {ok, _} = application:ensure_all_started(h2) end,
      fun(_) -> ok end,
-     [{"oversized body fallback after failed batch returns transport error",
+     [{"oversized body (> 1 MiB) after failed batch returns send_buffer_full cleanly",
        {timeout, 30, fun oversized_body_after_failed_batch/0}},
       {"oversized header block fallback after failed batch returns transport error",
        {timeout, 30, fun oversized_headers_after_failed_batch/0}},
@@ -29,7 +29,8 @@ fallback_failure_test_() ->
        {timeout, 30, fun validation_precedence_on_failed_batch/0}}]}.
 
 %% ---------------------------------------------------------------------------
-%% 1. Multiple small callers + oversized body (> 1 MiB) fallback caller
+%% 1. Multiple small callers + oversized body (> 1 MiB) rejected atomically
+%%    (no fallback retry, no exit on dying connection)
 %% ---------------------------------------------------------------------------
 
 oversized_body_after_failed_batch() ->
@@ -44,11 +45,11 @@ oversized_body_after_failed_batch() ->
         fun(Results) ->
             ?assertMatch(#{s1 := {error, closed},
                            s3 := {error, closed},
-                           s5 := {error, closed}}, Results)
+                           s5 := {error, send_buffer_full}}, Results)
         end).
 
 %% ---------------------------------------------------------------------------
-%% 2. Small caller + oversized header block (> 16 KiB peer_max_frame_size)
+%% 2. Multiple small callers + oversized header block (> 16 KiB frame) fallback
 %% ---------------------------------------------------------------------------
 
 oversized_headers_after_failed_batch() ->
@@ -56,14 +57,16 @@ oversized_headers_after_failed_batch() ->
     %% while staying under the 64 KiB max_header_list_size -> triggers need_fallback.
     BigHdr = [{<<"x-big">>, binary:copy(<<$h>>, 30000)}],
     run_batch_plus_followup(
-        [<<"/a">>, <<"/bighdr">>],
-        fun(Conn, [S1, S3]) ->
+        [<<"/a">>, <<"/b">>, <<"/bighdr">>],
+        fun(Conn, [S1, S3, S5]) ->
             [{s1, fun() -> h2:respond(Conn, S1, 200, [], <<"ok1">>) end},
-             {s3, fun() -> h2:respond(Conn, S3, 200, BigHdr, <<"body">>) end}]
+             {s3, fun() -> h2:respond(Conn, S3, 200, [], <<"ok3">>) end},
+             {s5, fun() -> h2:respond(Conn, S5, 200, BigHdr, <<"body">>) end}]
         end,
         fun(Results) ->
             ?assertMatch(#{s1 := {error, closed},
-                           s3 := {error, closed}}, Results)
+                           s3 := {error, closed},
+                           s5 := {error, closed}}, Results)
         end).
 
 %% ---------------------------------------------------------------------------
