@@ -103,11 +103,13 @@
 %% drain via the existing {flush_stream,_} self-cast, one write per cap-sized
 %% batch, so multi-MB responses keep yielding to inbound frames.
 -define(MAX_COALESCED_BODY_BYTES, 1024 * 1024).
-%% Outbound response gather caps: with TCP_NODELAY enabled, every Transport:send
+%% Outbound response batch caps: with TCP_NODELAY enabled, every Transport:send
 %% costs a syscall — and over TLS a sync gen_statem:call into tls_sender plus an
-%% AEAD record. Draining already-queued `{respond, ...}' calls with `after 0'
-%% coalesces multiplexed bursts above TLS while adding zero timer delay to
-%% single-stream requests.
+%% AEAD record. Staging consecutive compatible `{respond, ...}' calls in strict
+%% FIFO order into `#state.out_batch_*' and flushing on cap, before any
+%% non-respond event, or on a mailbox-tail `flush_out_batch' message coalesces
+%% multiplexed bursts above TLS while adding zero timer delay to single-stream
+%% requests and preserving exact state-machine ordering.
 -define(GATHER_MAX_RESPONSES, 64).
 -define(GATHER_MAX_BYTES, 65536).
 
@@ -3048,10 +3050,11 @@ data_frames(StreamId, Bin, MaxFrameSize, End) ->
      | data_frames(StreamId, Rest, MaxFrameSize, End)].
 
 %% Buffer the payload onto the stream's send_buffer (with cap check), then
-%% drain at most one DATA frame synchronously. If more remains and the
-%% windows still allow it, flush_stream_one_chunk/2 self-casts so the
-%% gen_statem yields between frames — that way inbound frames (PING,
-%% WINDOW_UPDATE, RST_STREAM) get processed instead of queuing up for the
+%% drain one flow-control-ready coalesced batch of DATA frames (bounded by
+%% ?MAX_COALESCED_BODY_BYTES) synchronously. If more remains and the windows
+%% still allow it, flush_stream_one_chunk/2 self-casts `{flush_stream, StreamId}'
+%% so the gen_statem yields between cap-sized batches — that way inbound frames
+%% (PING, WINDOW_UPDATE, RST_STREAM) get processed instead of queuing up for the
 %% duration of a multi-megabyte body.
 handle_send_data(From, StreamId, Data, EndStream, #state{streams = Streams} = State) ->
     case maps:find(StreamId, Streams) of
@@ -3081,11 +3084,12 @@ handle_send_data(From, StreamId, Data, EndStream, #state{streams = Streams} = St
             {keep_state, State, [{reply, From, {error, unknown_stream}}]}
     end.
 
-%% Blocking send: append the data and drain a chunk. If the window already
-%% accepted everything, reply `ok'. Otherwise park the caller on the stream's
-%% send_waiters until the buffer drains (flush_stream/2 releases it) or the
-%% per-call timer fires with {error, timeout}. Parking the caller is what bounds
-%% buffering: it cannot enqueue more until this call returns.
+%% Blocking send: append the data and drain one coalesced batch (up to
+%% ?MAX_COALESCED_BODY_BYTES). If the window already accepted everything, reply
+%% `ok'. Otherwise park the caller on the stream's send_waiters until the buffer
+%% drains (flush_stream/2 releases it) or the per-call timer fires with
+%% {error, timeout}. Parking the caller is what bounds buffering: it cannot
+%% enqueue more until this call returns.
 handle_send_data_blocking(From, StreamId, Data, EndStream, Timeout,
                           #state{streams = Streams} = State) ->
     case maps:find(StreamId, Streams) of
@@ -3197,9 +3201,9 @@ release_send_waiter_timeout(TimerRef, #state{streams = Streams} = State) ->
         end
     end, State, Streams).
 
-%% Drain one chunk, release any satisfied blocking-send waiters, then emit any
-%% trailers that were queued behind the buffered DATA. The single choke point
-%% used by every flush trigger.
+%% Drain one coalesced batch (up to ?MAX_COALESCED_BODY_BYTES), release any
+%% satisfied blocking-send waiters, then emit any trailers that were queued
+%% behind the buffered DATA. The single choke point used by every flush trigger.
 flush_stream(StreamId, State) ->
     case flush_stream_one_chunk(StreamId, State) of
         {ok, State1, false} ->

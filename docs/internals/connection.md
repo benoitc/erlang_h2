@@ -111,8 +111,14 @@ costs nothing on the request path.
   (`flush_send_queue/8` + `commit_flush_batch/6` + `apply_flush_commits/2`)
   build wire iodata purely first and only close streams, settle parked
   blocking `send_data/5` waiters, emit deferred trailers, or reply `ok` after
-  the transport write succeeds. Transport errors terminate the connection and
-  fail all affected callers and waiters.
+  the transport write succeeds. Transport errors terminate the connection, fail
+  remaining affected callers and waiters once, and return `{error, Reason}`
+  rather than `need_fallback` to a following fallback-requiring `respond/5`.
+- **Committed buffered END_STREAM and trailers are immutable.** Once
+  `pending_end_stream = true` or `pending_trailers =/= undefined` is set on a
+  buffered stream, further `send_data` (blocking or non-blocking) and
+  `send_trailers` calls return `{error, invalid_stream_state}` so a buffered
+  response cannot be modified, un-terminated, or have its trailers replaced.
 - **Never bypass the `gen_statem` mailbox.** Outbound response batching
   accumulates consecutive compatible `{respond, ...}` calls in `#state.out_batch_*`
   and flushes before any other event via `{next_event, EventType, Event}` (or

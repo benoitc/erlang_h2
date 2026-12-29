@@ -35,9 +35,21 @@ All notable changes to `h2` are documented here. This project follows [Semantic 
 ### Fixed
 
 - Outbound flush and response batches no longer close streams or report `ok` to
-  blocking `h2:send_data/5` callers before transport writes succeed; transport
-  write failures (including deferred trailers) stop the connection and fail all
-  affected callers and parked waiters cleanly.
+  blocking `h2:send_data/5` callers before transport writes succeed. On a
+  transport write failure (including a failed `SETTINGS` ACK, a failed buffered
+  DATA flush after `SETTINGS` ACK, or a failed deferred trailer write), the
+  connection stops and settles remaining affected callers and parked waiters
+  once with `{error, Reason}` (a waiter whose DATA write already succeeded
+  before a subsequent deferred trailer write fails settles `ok` once without a
+  duplicate reply). A fallback-requiring `h2:respond/5` call queued behind a
+  failing response batch now receives `{error, Reason}` directly instead of
+  retrying against the stopping connection.
+- Committed buffered responses, pending `END_STREAM`, and deferred trailers can
+  no longer be modified or overwritten while waiting for flow-control credit:
+  handler exceptions send the fallback `500` error body only when the `500`
+  headers were accepted, and subsequent blocking or non-blocking `send_data` or
+  `send_trailers` calls after a committed buffered `END_STREAM` or queued
+  trailers return `{error, invalid_stream_state}`.
 - Closing, cancelling, or resetting a stream now clears deferred trailers and
   guards deferred DATA/trailer drains against closed streams (RFC 9113 §5.1,
   §6.4).
@@ -51,7 +63,8 @@ All notable changes to `h2` are documented here. This project follows [Semantic 
   over unconsumed application bytes.
 - `Content-Length` now requires strict ASCII decimal digits (`1*DIGIT`,
   RFC 9110 §8.6), rejecting signed values such as `+1` on both inbound and
-  outbound requests and responses, and duplicate or conflicting `Host` request
+  outbound requests and responses while avoiding quadratic bignum conversion
+  costs on long digit strings, and duplicate or conflicting `Host` request
   headers are now rejected (RFC 9110 §5.2, §7.2; RFC 9113 §8.3.1).
 
 ## [0.20.0] - 2026-12-13

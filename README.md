@@ -264,7 +264,7 @@ h2:start_server(8443, #{cert => ..., key => ..., handler => ...,
                         acceptors => 100}).
 ```
 
-Default is `erlang:system_info(schedulers)` (one per core). 100 is a good ceiling for high connection-rate workloads; going higher rarely helps. Complementary knobs: kernel `somaxconn` / `tcp_max_syn_backlog`, OS-level SSL session cache, and a `handler` that spawns per request (the built-in server loop already does).
+Default is `erlang:system_info(schedulers)` (one per core). 100 is a good ceiling for high connection-rate workloads; going higher rarely helps. Complementary knobs: kernel `somaxconn` / `tcp_max_syn_backlog`, OS-level SSL session cache, and a `handler` that spawns per request (the built-in server owner loop does this under the default `handler_mode => spawn`; with `handler_mode => inline`, spawn your own worker).
 
 ## CONNECT tunnels (RFC 9113 §8.5)
 
@@ -415,7 +415,7 @@ fun(Conn, Sid, _Method, _Path, _Headers) ->
 end.
 ```
 
-`h2:set_stream_handler/3,4` works after the stream exists too: any events that arrived before registration are buffered and replayed to the handler in order, never dropped to the owner.
+`h2:set_stream_handler/3,4` works after the stream exists too: when no connection-wide `stream_handler` is set (or on a client stream created with `defer => true`), events that arrived before registration are buffered and replayed to the handler in arrival order, never dropped to the owner. When a server configures a connection-wide `stream_handler => Pid`, events arriving before a per-stream `set_stream_handler/3,4` override are already delivered directly to that default `stream_handler` rather than buffered or replayed.
 
 **Receive backpressure.** By default (`auto`) the stream receive window is replenished on dispatch, so a slow handler's mailbox can grow unbounded. Pass `#{flow_control => manual}` (at request time, in `set_stream_handler/4`, or connection-wide on a server) and call `h2:consume/3` after processing, so `WINDOW_UPDATE` tracks consumer progress:
 
@@ -579,9 +579,11 @@ One port, TLS picks per connection. Handshake in the per-connection process, not
 
 ## Performance
 
-Each connection is one `h2_connection` gen_statem that owns the socket; each
-request is handled in its own process, so in-flight concurrency scales with BEAM
-schedulers.
+Each connection is one `h2_connection` gen_statem that owns the socket; under
+the default `handler_mode => spawn`, each request is handled in its own process
+so in-flight concurrency scales with BEAM schedulers (with
+`handler_mode => inline`, the handler runs in the server connection owner loop
+and should spawn its own worker for concurrent or blocking work).
 
 For the common request/response, prefer `h2:respond/5` (status + headers + body
 in one call, coalescing HEADERS with ready DATA frames and batching consecutive
