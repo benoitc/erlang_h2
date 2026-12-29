@@ -32,6 +32,7 @@
 -define(END_STREAM, 16#1).
 
 -define(NO_ERROR, 0).
+-define(INTERNAL_ERROR, 2).
 -define(STREAM_CLOSED, 5).
 -define(ENHANCE_YOUR_CALM, 11).
 
@@ -51,8 +52,16 @@ in_flight_test_() ->
        {timeout, 30, fun server_data_after_peer_reset/0}},
       {"server: DATA in flight after a 413 for max_body_size is discarded",
        {timeout, 30, fun server_data_after_too_large/0}},
+      {"server: DATA in flight after handler crash reset is discarded",
+       {timeout, 30, fun server_data_after_handler_crash_reset/0}},
+      {"server: DATA after declared max_body_size with END_STREAM is reset",
+       {timeout, 30, fun server_data_after_declared_too_large_end_stream/0}},
+      {"server: in-flight HEADERS after h2:cancel are bounded then reset",
+       {timeout, 30, fun server_headers_after_cancel_bounded/0}},
       {"client: DATA in flight after h2:cancel is discarded, not reset again",
-       {timeout, 30, fun client_data_after_cancel/0}}]}.
+       {timeout, 30, fun client_data_after_cancel/0}},
+      {"client: in-flight response HEADERS and DATA after h2:cancel keep HPACK in sync",
+       {timeout, 30, fun client_headers_and_data_after_cancel/0}}]}.
 
 %% ---------------------------------------------------------------------------
 %% Server: raw client
@@ -107,7 +116,7 @@ server_data_past_window() ->
         ok = send(Raw2, [data(Sid, 100) || _ <- lists:seq(1, 10)]),
         {Within, Raw3} = ping_round_trip(Raw2),
         ?assertEqual([], frames_of_type(Within, ?RST_STREAM)),
-        ok = send(Raw3, [data(Sid, 1) || _ <- lists:seq(1, 200)]),
+        ok = send(Raw3, [data(Sid, 1) || _ <- lists:seq(1, 202)]),
         {Back, _} = read_frames(Raw3, fun({T, _, _, _}) -> T =:= ?GOAWAY end, 10000),
         ?assertMatch([_ | _], [F || {?RST_STREAM, _, S, <<?STREAM_CLOSED:32>>} = F <- Back,
                                     S =:= Sid]),
@@ -151,6 +160,79 @@ server_data_after_too_large() ->
         {Back, _} = ping_round_trip(Raw2),
         ?assertEqual([], frames_of_type(Back, ?RST_STREAM)),
         ?assertEqual([], frames_of_type(Back, ?GOAWAY))
+    end).
+
+%% When a server handler crashes after sending incomplete final headers on an
+%% open upload stream, handler_crash_reset emits RST_STREAM(INTERNAL_ERROR).
+%% Client DATA still in flight within the stream window MUST be discarded
+%% without extra RST_STREAM frames or ENHANCE_YOUR_CALM.
+server_data_after_handler_crash_reset() ->
+    with_raw_client(#{}, fun(Raw0) ->
+        {Sid, Raw1} = post(Raw0, <<"/crash-mid">>, false),
+        {Reset, Raw2} = wire_reset(Raw1, Sid),
+        ?assertEqual({rst, ?INTERNAL_ERROR}, Reset),
+        ok = send(Raw2, [data(Sid, 100) || _ <- lists:seq(1, 400)]),
+        {Back, Raw3} = ping_round_trip(Raw2),
+        ?assertEqual([], frames_of_type(Back, ?RST_STREAM)),
+        ?assertEqual([], frames_of_type(Back, ?GOAWAY)),
+        ?assertMatch([_ | _], [F || {?WINDOW_UPDATE, _, 0, _} = F <- Back]),
+        assert_serves(Raw3)
+    end).
+
+%% A request that declared Content-Length > max_body_size AND set END_STREAM
+%% already ended the client's side, so subsequent DATA is NOT legitimately in
+%% flight and MUST receive RST_STREAM(STREAM_CLOSED).
+server_data_after_declared_too_large_end_stream() ->
+    with_raw_client(#{max_body_size => 1000}, fun(Raw0) ->
+        Headers = request_headers(<<"POST">>, <<"/quiet">>)
+                  ++ [{<<"content-length">>, <<"5000">>}],
+        {Sid, Raw1} = open(Raw0, Headers, true),
+        {Reset, Raw2} = wire_reset(Raw1, Sid),
+        ?assertEqual({rst, ?NO_ERROR}, Reset),
+        ok = send(Raw2, data(Sid, 100)),
+        {Back, _} = read_frames(Raw2, fun({T, _, _, _}) -> T =:= ?RST_STREAM end, 5000),
+        ?assertMatch({?RST_STREAM, _, Sid, <<?STREAM_CLOSED:32>>},
+                     lists:last([none | Back]))
+    end).
+
+%% RFC 9113 §5.1 / §5.4.2: a bounded number of in-flight HEADERS frames
+%% (e.g. trailers) after our RST_STREAM are HPACK-decoded and discarded without
+%% a second RST_STREAM, while flooding beyond the bound still triggers
+%% RST_STREAM(STREAM_CLOSED) and GOAWAY(ENHANCE_YOUR_CALM).
+server_headers_after_cancel_bounded() ->
+    with_raw_client(#{}, fun(Raw0) ->
+        {Sid, Raw1} = post(Raw0, <<"/refuse">>, false),
+        {Reset, Raw2} = wire_reset(Raw1, Sid),
+        ?assertEqual({rst, ?NO_ERROR}, Reset),
+        %% First in-flight HEADERS (END_STREAM=false) is decoded & discarded.
+        {Blk1, Enc1} = h2_hpack:encode([{<<"x-inflight-1">>, <<"val1">>}],
+                                       maps:get(enc, Raw2)),
+        ok = send(Raw2, h2_frame:encode(h2_frame:headers(Sid, Blk1, false))),
+        {Within, Raw3} = ping_round_trip(Raw2#{enc := Enc1}),
+        ?assertEqual([], frames_of_type(Within, ?RST_STREAM)),
+        %% Second in-flight HEADERS (END_STREAM=true) is also decoded & discarded,
+        %% and closes the remaining allowance.
+        {Blk2, Enc2} = h2_hpack:encode([{<<"x-inflight-2">>, <<"val2">>}], Enc1),
+        ok = send(Raw3, h2_frame:encode(h2_frame:headers(Sid, Blk2, true))),
+        {Within2, Raw4} = ping_round_trip(Raw3#{enc := Enc2}),
+        ?assertEqual([], frames_of_type(Within2, ?RST_STREAM)),
+        %% Connection still serves and HPACK dynamic table stayed in sync.
+        Raw4a = serve_one(Raw4),
+        %% Now open another cancelled stream and flood 205 HEADERS frames:
+        %% past the 2-frame cap, the server resets and drops the connection.
+        {Sid2, Raw5} = post(Raw4a, <<"/refuse">>, false),
+        {Reset2, Raw6} = wire_reset(Raw5, Sid2),
+        ?assertEqual({rst, ?NO_ERROR}, Reset2),
+        {FloodFrames, _EncFinal} = lists:mapfoldl(fun(_, E) ->
+            {B, E1} = h2_hpack:encode([{<<"x-flood">>, <<"1">>}], E),
+            {h2_frame:encode(h2_frame:headers(Sid2, B, false)), E1}
+        end, maps:get(enc, Raw6), lists:seq(1, 205)),
+        ok = send(Raw6, FloodFrames),
+        {Back, _} = read_frames(Raw6, fun({T, _, _, _}) -> T =:= ?GOAWAY end, 10000),
+        ?assertMatch([_ | _], [F || {?RST_STREAM, _, S, <<?STREAM_CLOSED:32>>} = F <- Back,
+                                    S =:= Sid2]),
+        ?assertMatch({?GOAWAY, _, 0, <<_:32, ?ENHANCE_YOUR_CALM:32, _/binary>>},
+                     lists:last([none | Back]))
     end).
 
 %% ---------------------------------------------------------------------------
@@ -208,6 +290,75 @@ raw_server(LS, Test) ->
     receive stop -> ok after 5000 -> ok end,
     gen_tcp:close(S).
 
+%% The client cancels a request before the server's in-flight response HEADERS
+%% (which updates the HPACK dynamic table), DATA, and trailing HEADERS arrive.
+%% RFC 9113 §5.1 / §4.3: client MUST decode the discarded HEADERS to keep HPACK
+%% synchronized, discard the DATA, emit no duplicate RST_STREAM, and decode a
+%% follow-up response referencing the dynamic-table entry from stream 1.
+client_headers_and_data_after_cancel() ->
+    {ok, LS} = gen_tcp:listen(0, [binary, {active, false}, {packet, raw},
+                                  {reuseaddr, true}]),
+    {ok, Port} = inet:port(LS),
+    Test = self(),
+    Peer = spawn_link(fun() -> raw_server_headers_in_flight(LS, Test) end),
+    {ok, Conn} = h2:connect("127.0.0.1", Port, #{transport => tcp}),
+    try
+        ok = h2:wait_connected(Conn),
+        {ok, Sid1} = h2:request(Conn, <<"GET">>, <<"/slow">>, [{<<"host">>, <<"x">>}]),
+        receive {peer, Peer, req1_seen} -> ok after 5000 -> error(no_req1) end,
+        %% Cancel BEFORE server sends response HEADERS + DATA + trailers.
+        ok = h2:cancel(Conn, Sid1, cancel),
+        receive {peer, Peer, {frames, Back}} ->
+            ?assertEqual([], frames_of_type(Back, ?RST_STREAM)),
+            ?assertEqual([], frames_of_type(Back, ?GOAWAY))
+        after 10000 -> error(no_frames)
+        end,
+        %% Second request proves HPACK stayed synchronized across the discarded
+        %% stream-1 HEADERS (server references dynamic entry inserted on Sid1).
+        {ok, Sid3} = h2:request(Conn, <<"GET">>, <<"/ok">>, [{<<"host">>, <<"x">>}]),
+        {200, Hdrs3} = receive
+            {h2, Conn, {response, Sid3, Status, H}} -> {Status, H}
+        after 5000 -> error(no_resp3)
+        end,
+        ?assertEqual(<<"dyn-from-cancelled-stream">>,
+                     proplists:get_value(<<"x-dyn-sync">>, Hdrs3))
+    after
+        try h2:close(Conn) catch _:_ -> ok end,
+        unlink(Peer),
+        exit(Peer, kill),
+        gen_tcp:close(LS),
+        flush()
+    end.
+
+raw_server_headers_in_flight(LS, Test) ->
+    {ok, S} = gen_tcp:accept(LS, 5000),
+    {ok, ?PREFACE} = gen_tcp:recv(S, byte_size(?PREFACE), 5000),
+    ok = gen_tcp:send(S, [h2_frame:encode(h2_frame:settings([])),
+                          h2_frame:encode(h2_frame:settings_ack())]),
+    Raw = #{sock => S, buf => <<>>},
+    {Frames1, Raw1} = read_frames(Raw, fun({T, _, _, _}) -> T =:= ?HEADERS end, 5000),
+    {?HEADERS, _, Sid1, _} = lists:last(Frames1),
+    Test ! {peer, self(), req1_seen},
+    %% Wait for client's RST_STREAM(CANCEL), then send the response HEADERS +
+    %% DATA + trailers that were "already in flight".
+    {_, Raw2} = read_frames(Raw1, fun({T, _, _, _}) -> T =:= ?RST_STREAM end, 5000),
+    Enc0 = h2_hpack:new_context(),
+    DynHdr = {<<"x-dyn-sync">>, <<"dyn-from-cancelled-stream">>},
+    {RespBlk1, Enc1} = h2_hpack:encode([{<<":status">>, <<"200">>}, DynHdr], Enc0),
+    {TrlBlk1, Enc2} = h2_hpack:encode([{<<"x-trailer">>, <<"done">>}], Enc1),
+    ok = gen_tcp:send(S, [h2_frame:encode(h2_frame:headers(Sid1, RespBlk1, false)),
+                          [data(Sid1, 100) || _ <- lists:seq(1, 200)],
+                          h2_frame:encode(h2_frame:headers(Sid1, TrlBlk1, true))]),
+    {Back, Raw3} = ping_round_trip(Raw2),
+    Test ! {peer, self(), {frames, Back}},
+    %% Answer stream 3 referencing DynHdr from Enc2 (indexed dynamic-table ref).
+    {Frames3, _Raw4} = read_frames(Raw3, fun({T, _, _, _}) -> T =:= ?HEADERS end, 5000),
+    {?HEADERS, _, Sid3, _} = lists:last(Frames3),
+    {RespBlk3, _Enc3} = h2_hpack:encode([{<<":status">>, <<"200">>}, DynHdr], Enc2),
+    ok = gen_tcp:send(S, h2_frame:encode(h2_frame:headers(Sid3, RespBlk3, true))),
+    receive stop -> ok after 5000 -> ok end,
+    gen_tcp:close(S).
+
 %% ---------------------------------------------------------------------------
 %% Helpers
 %% ---------------------------------------------------------------------------
@@ -226,6 +377,9 @@ with_raw_client(Opts, Fun) ->
             <<"/refuse-open">> ->
                 ok = h2:send_response(Conn, Sid, 405, []),
                 ok = h2:cancel(Conn, Sid, no_error);
+            <<"/crash-mid">> ->
+                ok = h2:send_response(Conn, Sid, 200, []),
+                error(simulated_handler_crash);
             <<"/done">> ->
                 ok = h2:respond(Conn, Sid, 200, [], <<>>);
             <<"/quiet">> ->

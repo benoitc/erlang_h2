@@ -17,14 +17,15 @@
 %% Past both, `reason/2' answers `unknown' and the connection falls back to
 %% the stream id ranges it has used.
 %%
-%% A stream that this endpoint reset also remembers how many bytes of DATA the
-%% peer may still have in flight (see `discard/3'), in the second layer, so
-%% that it outlives the stream's full record.
+%% A stream that this endpoint reset also remembers how many bytes of DATA and
+%% how many HEADERS blocks the peer may still have in flight (see `discard/4'
+%% and `discard_headers/3'), in the second layer, so that it outlives the
+%% stream's full record.
 %%
 %% Internal: used by `h2_connection' only.
 -module(h2_closed_streams).
 
--export([new/0, add/3, reason/2, no_content/2, discard/3]).
+-export([new/0, add/3, reason/2, no_content/2, discard/3, discard/4, discard_headers/3]).
 
 -export_type([t/0, reason/0]).
 
@@ -44,10 +45,12 @@
 %% `no_content': closed by END_STREAM after a response with no content was
 %% sent. It reads as `end_stream' through `reason/2'.
 %%
-%% `rst': the peer reset the stream. `{rst_sent, Allowance}': this endpoint
-%% did; the peer may still have up to Allowance bytes of DATA on the way. Both
-%% read as `rst' through `reason/2'.
--type reason() :: end_stream | no_content | rst | {rst_sent, non_neg_integer()}.
+%% `rst': the peer reset the stream. `{rst_sent, DataAllowance, HdrAllowance}':
+%% this endpoint did; the peer may still have up to DataAllowance bytes of DATA
+%% and HdrAllowance HEADERS blocks on the way. Both read as `rst' through
+%% `reason/2'.
+-type reason() :: end_stream | no_content | rst
+                | {rst_sent, non_neg_integer(), non_neg_integer()}.
 -opaque t() :: #closed{}.
 
 -spec new() -> t().
@@ -72,9 +75,9 @@ add(StreamId, Reason, #closed{records = Q, records_count = N,
 -spec reason(non_neg_integer(), t()) -> end_stream | rst | unknown.
 reason(StreamId, #closed{reasons = Reasons}) ->
     case maps:get(StreamId, Reasons, unknown) of
-        no_content      -> end_stream;
-        {rst_sent, _}   -> rst;
-        Reason          -> Reason
+        no_content         -> end_stream;
+        {rst_sent, _, _}   -> rst;
+        Reason             -> Reason
     end.
 
 %% @doc True when StreamId closed after a response with no content was sent.
@@ -91,12 +94,38 @@ no_content(StreamId, #closed{reasons = Reasons}) ->
 %% the caller treats the frame as a stream error.
 %%
 %% A frame costs at least one byte, so empty frames do not go on for free.
+%% If the discarded frame carries END_STREAM, both allowances drop to zero
+%% because the peer cannot legitimately send anything after its own END_STREAM.
 -spec discard(non_neg_integer(), non_neg_integer(), t()) -> {ok, t()} | no.
-discard(StreamId, Size, #closed{reasons = Reasons} = Closed) ->
+discard(StreamId, Size, Closed) ->
+    discard(StreamId, Size, false, Closed).
+
+-spec discard(non_neg_integer(), non_neg_integer(), boolean(), t()) -> {ok, t()} | no.
+discard(StreamId, Size, EndStream, #closed{reasons = Reasons} = Closed) ->
     case maps:find(StreamId, Reasons) of
-        {ok, {rst_sent, Allowance}} when Allowance >= max(Size, 1) ->
-            Left = Allowance - max(Size, 1),
-            {ok, Closed#closed{reasons = Reasons#{StreamId := {rst_sent, Left}}}};
+        {ok, {rst_sent, Allowance, HdrAllowance}} when Allowance >= max(Size, 1) ->
+            Next = case EndStream of
+                true  -> {rst_sent, 0, 0};
+                false -> {rst_sent, Allowance - max(Size, 1), HdrAllowance}
+            end,
+            {ok, Closed#closed{reasons = Reasons#{StreamId := Next}}};
+        _ ->
+            no
+    end.
+
+%% @doc Take an in-flight HEADERS block on StreamId out of the bounded header
+%% allowance of a stream this endpoint reset (RFC 9113 §5.1, §5.4.2). The
+%% caller must still HPACK-decode the block (§4.3). If the discarded HEADERS
+%% carries END_STREAM, both DATA and HEADERS allowances drop to zero.
+-spec discard_headers(non_neg_integer(), boolean(), t()) -> {ok, t()} | no.
+discard_headers(StreamId, EndStream, #closed{reasons = Reasons} = Closed) ->
+    case maps:find(StreamId, Reasons) of
+        {ok, {rst_sent, Allowance, HdrAllowance}} when HdrAllowance > 0 ->
+            Next = case EndStream of
+                true  -> {rst_sent, 0, 0};
+                false -> {rst_sent, Allowance, HdrAllowance - 1}
+            end,
+            {ok, Closed#closed{reasons = Reasons#{StreamId := Next}}};
         _ ->
             no
     end.
@@ -136,12 +165,16 @@ reason_test_() ->
      ?_assertNot(no_content(11, C2))].
 
 discard_test_() ->
-    {[], C} = add(1, {rst_sent, 10}, new()),
+    {[], C} = add(1, {rst_sent, 10, 2}, new()),
     {[], C1} = add(3, rst, C),
     {[], C2} = add(5, end_stream, C1),
     {ok, C3} = discard(1, 4, C2),
     {ok, C4} = discard(1, 5, C3),
     {ok, C5} = discard(1, 1, C4),
+    {ok, CH1} = discard_headers(1, false, C2),
+    {ok, CH2} = discard_headers(1, false, CH1),
+    {ok, CHEnd} = discard_headers(1, true, C2),
+    {ok, CDEnd} = discard(1, 4, true, C2),
     [%% A stream we reset reads as reset.
      ?_assertEqual(rst, reason(1, C)),
      %% The allowance is spent frame by frame, down to nothing.
@@ -153,17 +186,29 @@ discard_test_() ->
      %% An empty frame costs a byte.
      ?_assertMatch({ok, _}, discard(1, 0, C4)),
      ?_assertEqual(no, discard(1, 0, C5)),
+     %% END_STREAM on discarded DATA or HEADERS zeroes remaining allowance.
+     ?_assertEqual(no, discard(1, 1, CDEnd)),
+     ?_assertEqual(no, discard_headers(1, false, CDEnd)),
+     ?_assertEqual(no, discard(1, 1, CHEnd)),
+     ?_assertEqual(no, discard_headers(1, false, CHEnd)),
+     %% Bounded HEADERS allowance: 2 allowed, 3rd refused; DATA unaffected when END_STREAM=false.
+     ?_assertEqual(no, discard_headers(1, false, CH2)),
+     ?_assertMatch({ok, _}, discard(1, 10, CH1)),
      %% Only a stream we reset has an allowance.
      ?_assertEqual(no, discard(3, 1, C2)),
      ?_assertEqual(no, discard(5, 1, C2)),
-     ?_assertEqual(no, discard(7, 1, C2))].
+     ?_assertEqual(no, discard(7, 1, C2)),
+     ?_assertEqual(no, discard_headers(3, false, C2)),
+     ?_assertEqual(no, discard_headers(5, false, C2)),
+     ?_assertEqual(no, discard_headers(7, false, C2))].
 
 discard_survives_eviction_test_() ->
-    {[], C} = add(1, {rst_sent, 100}, new()),
+    {[], C} = add(1, {rst_sent, 100, 2}, new()),
     %% Past the records limit the full record goes; the allowance stays.
     {Evicted, C1} = add_all(lists:seq(3, 2 * (?RECORDS_LIMIT + 1), 2), end_stream, C),
     [?_assert(lists:member(1, Evicted)),
-     ?_assertMatch({ok, _}, discard(1, 100, C1))].
+     ?_assertMatch({ok, _}, discard(1, 100, C1)),
+     ?_assertMatch({ok, _}, discard_headers(1, false, C1))].
 
 records_limit_test_() ->
     Ids = lists:seq(1, 2 * ?RECORDS_LIMIT + 5, 2),

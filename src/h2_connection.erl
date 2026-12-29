@@ -1599,10 +1599,11 @@ handle_headers(StreamId, HeaderBlock, EndStream, EndHeaders, _Priority, #state{m
             %% STREAM_CLOSED.
             {error, stream_closed, State};
         {ok, #stream{state = closed, closed_reason = rst}} ->
-            %% RFC 9113 §5.1: after RST_STREAM, further frames on the stream
-            %% are a stream error STREAM_CLOSED (peer/self may have in-flight
-            %% frames; don't tear down the connection).
-            reject_header_block(StreamId, stream_closed, HeaderBlock, EndHeaders, State);
+            %% RFC 9113 §5.1: after the peer's RST_STREAM, further HEADERS is a
+            %% stream error STREAM_CLOSED. After ours, bounded in-flight HEADERS
+            %% are HPACK-decoded and discarded without a duplicate reset (§5.4.2).
+            discard_headers_after_reset(StreamId, HeaderBlock, EndStream,
+                                        EndHeaders, State);
         {ok, _Stream} ->
             %% RFC 9113 §5.1 (half_closed_remote): HEADERS in this state is a
             %% stream error STREAM_CLOSED.
@@ -1615,8 +1616,8 @@ handle_headers(StreamId, HeaderBlock, EndStream, EndHeaders, _Priority, #state{m
                 end_stream ->
                     {error, stream_closed, State};
                 rst ->
-                    reject_header_block(StreamId, stream_closed, HeaderBlock,
-                                        EndHeaders, State);
+                    discard_headers_after_reset(StreamId, HeaderBlock, EndStream,
+                                                EndHeaders, State);
                 unknown ->
                     case above_goaway(StreamId, State) of
                         true ->
@@ -1887,7 +1888,10 @@ handle_server_initial(StreamId, Stream, Headers, Protocol, EndStream, State) ->
         {ok, ExpectedCL} when is_integer(ExpectedCL),
                               ExpectedCL > State#state.max_body_size ->
             %% Declared too large: answered before the owner ever sees it.
-            {ok, connected, too_large(StreamId, Stream, false, State)};
+            %% Record the remote end-of-stream state so END_STREAM=true gets
+            %% zero in-flight discard allowance.
+            Stream1 = Stream#stream{state = stream_state_after_end(EndStream)},
+            {ok, connected, too_large(StreamId, Stream1, false, State)};
         {ok, ExpectedCL} ->
             case h2_headers:end_stream_body_mismatch(ExpectedCL, EndStream) of
                 true ->
@@ -2193,7 +2197,7 @@ handle_data_frame(StreamId, Data, EndStream, FlowControlled,
                     %% DATA is a stream error STREAM_CLOSED. After ours, what
                     %% was already in flight is discarded.
                     {ok, connected,
-                     discard_data_after_reset(StreamId, FlowControlled, State0a)};
+                     discard_data_after_reset(StreamId, FlowControlled, EndStream, State0a)};
                 {ok, _} ->
                     %% half_closed_remote etc.: stream-scoped STREAM_CLOSED.
                     {ok, connected, reset_stream(StreamId, stream_closed, State0a)};
@@ -2204,7 +2208,7 @@ handle_data_frame(StreamId, Data, EndStream, FlowControlled,
                             {error, stream_closed, State0a};
                         rst ->
                             {ok, connected,
-                             discard_data_after_reset(StreamId, FlowControlled, State0a)};
+                             discard_data_after_reset(StreamId, FlowControlled, EndStream, State0a)};
                         unknown ->
                             case in_closed_stream_range(StreamId, State0a) of
                                 true ->
@@ -3407,7 +3411,7 @@ handle_handler_crash(From, _StreamId, State) ->
 handler_crash_reset(From, StreamId, State) ->
     case send_frame(h2_frame:rst_stream(StreamId, internal_error), State) of
         ok ->
-            State1 = close_stream(StreamId, rst, State),
+            State1 = close_stream(StreamId, rst_sent, State),
             {keep_state, State1, [{reply, From, ok}]};
         {error, SendReason} ->
             send_failed(From, SendReason, State)
@@ -3876,8 +3880,10 @@ close_stream(StreamId, Reason0, #state{streams = Streams} = State0) ->
     %% evicted still succeeds (after_response_gate/4).
     KeptReason = case maps:find(StreamId, Streams) of
         {ok, #stream{no_content_sent = true}} when Reason =:= end_stream -> no_content;
-        {ok, S0} when Reason0 =:= rst_sent -> {rst_sent, in_flight_allowance(S0)};
-        _ when Reason0 =:= rst_sent -> {rst_sent, 0};
+        {ok, S0} when Reason0 =:= rst_sent ->
+            {DataAllow, HdrAllow} = in_flight_allowance(S0),
+            {rst_sent, DataAllow, HdrAllow};
+        _ when Reason0 =:= rst_sent -> {rst_sent, 0, 0};
         _ -> Reason
     end,
     State = case maps:find(StreamId, Streams) of
@@ -3902,26 +3908,44 @@ close_stream(StreamId, Reason0, #state{streams = Streams} = State0) ->
     {Evicted, Closed1} = h2_closed_streams:add(StreamId, KeptReason, Closed),
     State#state{streams = maps:without(Evicted, Streams1), closed = Closed1}.
 
-%% RFC 9113 §5.1: after we reset a stream the peer can still have DATA on the
-%% way. A closed stream gets no WINDOW_UPDATE, so what the peer may have in
-%% flight is what is left of the stream window it was given, and nothing if it
-%% had already ended its side (it may not send more).
-in_flight_allowance(#stream{state = half_closed_remote}) -> 0;
-in_flight_allowance(#stream{state = closed}) -> 0;
-in_flight_allowance(#stream{recv_window_size = Window}) -> max(Window, 0).
+%% RFC 9113 §5.1: after we reset a stream the peer can still have DATA and
+%% HEADERS (response/trailers) on the way. A closed stream gets no
+%% WINDOW_UPDATE, so what the peer may have in flight is what is left of the
+%% stream window it was given plus a small bounded header-block allowance (2),
+%% and nothing if it had already ended its side (it may not send more).
+in_flight_allowance(#stream{state = half_closed_remote}) -> {0, 0};
+in_flight_allowance(#stream{state = closed}) -> {0, 0};
+in_flight_allowance(#stream{recv_window_size = Window}) -> {max(Window, 0), 2}.
 
 %% DATA on a stream that was reset (RFC 9113 §5.1). One we reset ourselves may
 %% have frames in flight that the peer sent before it saw the RST_STREAM: they
 %% are discarded without a second reset (§5.4.2: an endpoint SHOULD NOT send
 %% more than one), within what the stream window left it (see
-%% h2_closed_streams:discard/3). The payload was already counted against the
+%% h2_closed_streams:discard/4). The payload was already counted against the
 %% connection window by handle_data_frame/5 (§6.9). Anything else, a stream the
 %% peer reset or more than the window allowed, is a stream error
 %% STREAM_CLOSED, which counts against the reset budget.
-discard_data_after_reset(StreamId, FlowControlled, #state{closed = Closed} = State) ->
-    case h2_closed_streams:discard(StreamId, FlowControlled, Closed) of
+discard_data_after_reset(StreamId, FlowControlled, EndStream,
+                         #state{closed = Closed} = State) ->
+    case h2_closed_streams:discard(StreamId, FlowControlled, EndStream, Closed) of
         {ok, Closed1} -> State#state{closed = Closed1};
         no            -> sent_rst(StreamId, stream_closed, State)
+    end.
+
+%% HEADERS on a stream that was reset (RFC 9113 §5.1, §4.3). After our own
+%% RST_STREAM, bounded in-flight HEADERS (response or trailers) are still
+%% HPACK-decoded and discarded without emitting a duplicate RST_STREAM (§5.4.2);
+%% anything past the bound, after remote END_STREAM, or after the peer's own
+%% RST_STREAM stays a stream error STREAM_CLOSED counted against the reset budget.
+discard_headers_after_reset(StreamId, HeaderBlock, EndStream, EndHeaders,
+                            #state{closed = Closed} = State) ->
+    case h2_closed_streams:discard_headers(StreamId, EndStream, Closed) of
+        {ok, Closed1} ->
+            discard_header_block(StreamId, HeaderBlock, EndHeaders,
+                                 State#state{closed = Closed1});
+        no ->
+            reject_header_block(StreamId, stream_closed, HeaderBlock,
+                                EndHeaders, State)
     end.
 
 %% O(1): active_stream_count is kept in sync by put_stream/3.

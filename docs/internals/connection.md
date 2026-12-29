@@ -98,11 +98,12 @@ costs nothing on the request path.
 - **Closed streams still matter.** A frame on a stream that ended with
   END_STREAM is a connection error; on a stream that was reset it is a stream
   error. `close_stream/3` records which one. When we sent the RST_STREAM
-  (`rst_sent`), DATA the peer already had in flight is discarded instead,
-  within the stream window it had left, because each reset it caused would
-  otherwise count against the budget and a large upload we refuse could end
-  the connection. Pass `rst_sent` when the reset is ours, `rst` when the
-  peer's.
+  (`rst_sent`), DATA the peer already had in flight is discarded within the
+  stream window it had left, and up to two in-flight HEADERS blocks are
+  HPACK-decoded and discarded, because each reset they caused would otherwise
+  count against the budget and a large upload we refuse or a cancelled request
+  could end the connection. Pass `rst_sent` when the reset is ours (including
+  `handler_crash_reset/3`), `rst` when the peer's.
 - **REFUSED_STREAM for too many concurrent streams is not counted** against
   the reset budget. A busy, well-behaved client must not be dropped.
 - **A server answers before the SETTINGS exchange ends.** Calls a request
