@@ -33,7 +33,7 @@
 -export([set_stream_handler/3, set_stream_handler/4, unset_stream_handler/2]).
 -export([consume/3]).
 -export([send_trailers/3]).
--export([cancel_stream/2, cancel_stream/3]).
+-export([cancel_stream/2, cancel_stream/3, handler_crash/2]).
 -export([send_goaway/1, send_goaway/2, close/1]).
 -export([get_settings/1, get_peer_settings/1, peername/1, peercert/1, connection_info/1]).
 -export([sock_peername/1, sock_peercert/1, sock_connection_info/1]).
@@ -576,6 +576,11 @@ cancel_stream(Conn, StreamId) ->
 -spec cancel_stream(pid(), non_neg_integer(), atom()) -> ok | {error, term()}.
 cancel_stream(Conn, StreamId, ErrorCode) ->
     gen_statem:call(Conn, {cancel_stream, StreamId, ErrorCode}).
+
+%% @doc Atomic server-side recovery when a request handler raises an exception.
+-spec handler_crash(pid(), non_neg_integer()) -> ok | {error, term()}.
+handler_crash(Conn, StreamId) ->
+    gen_statem:call(Conn, {handler_crash, StreamId}).
 
 %% @doc Send GOAWAY frame.
 -spec send_goaway(pid()) -> ok | {error, term()}.
@@ -3294,6 +3299,74 @@ handle_cancel_stream(From, StreamId, ErrorCode, #state{streams = Streams} = Stat
             {keep_state, State, [{reply, From, {error, unknown_stream}}]}
     end.
 
+%% Atomic recovery when a server request handler raises an unhandled exception:
+%%   - Before final headers (including after 1xx only): send a 500 response
+%%     ("Internal Server Error", or headers-only END_STREAM for HEAD). If the
+%%     peer's max_header_list_size rejects even the 500 header block, reset
+%%     with INTERNAL_ERROR so the stream does not leak.
+%%   - Complete response already committed (including buffered pending_end_stream
+%%     or deferred pending_trailers): leave intact so it drains cleanly.
+%%   - Incomplete response with final headers already sent (open or
+%%     half_closed_remote, no pending END_STREAM or trailers): emit
+%%     RST_STREAM(INTERNAL_ERROR) via send_rst_stream (not counted against
+%%     peer-abuse MadeYouReset budgets) and close the stream so its concurrency
+%%     slot and buffers are released immediately.
+%%   - Already closed, half_closed_local, or unknown stream: no-op.
+handle_handler_crash(From, StreamId, #state{mode = server, streams = Streams,
+                                            encode_context = EncCtx} = State) ->
+    case maps:find(StreamId, Streams) of
+        {ok, #stream{state = StreamState, response_seen_final = false,
+                     request_method = ReqMethod} = Stream}
+          when StreamState == open; StreamState == half_closed_remote ->
+            AllHeaders = [{<<":status">>, <<"500">>}],
+            case check_outbound(response, AllHeaders, State) of
+                {error, _} ->
+                    send_rst_stream(StreamId, internal_error, State),
+                    State1 = close_stream(StreamId, rst, State),
+                    {keep_state, State1, [{reply, From, ok}]};
+                ok ->
+                    {HeaderBlock, EncCtx1} = h2_hpack:encode(AllHeaders, EncCtx),
+                    NoContent = h2_headers:no_content_status(ReqMethod, 500),
+                    case send_header_block(StreamId, HeaderBlock, NoContent, State) of
+                        {error, SendReason} ->
+                            send_failed(From, SendReason, State);
+                        ok when NoContent ->
+                            NewState = after_local_end(StreamState),
+                            Stream1 = Stream#stream{response_headers = AllHeaders,
+                                                    response_seen_final = true,
+                                                    no_content_sent = true,
+                                                    state = NewState},
+                            State1 = put_stream(StreamId, Stream1,
+                                                State#state{encode_context = EncCtx1}),
+                            {keep_state, close_if_ended(StreamId, NewState, State1),
+                             [{reply, From, ok}]};
+                        ok ->
+                            Stream1 = Stream#stream{response_headers = AllHeaders,
+                                                    response_seen_final = true,
+                                                    send_buffer = <<"Internal Server Error">>,
+                                                    pending_end_stream = true},
+                            State1 = put_stream(StreamId, Stream1,
+                                                State#state{encode_context = EncCtx1}),
+                            case flush_stream(StreamId, State1) of
+                                {ok, State2} ->
+                                    {keep_state, State2, [{reply, From, ok}]};
+                                {error, SendReason, State2} ->
+                                    send_failed(From, SendReason, State2)
+                            end
+                    end
+            end;
+        {ok, #stream{state = StreamState, response_seen_final = true,
+                     pending_end_stream = false, pending_trailers = undefined}}
+          when StreamState == open; StreamState == half_closed_remote ->
+            send_rst_stream(StreamId, internal_error, State),
+            State1 = close_stream(StreamId, rst, State),
+            {keep_state, State1, [{reply, From, ok}]};
+        _ ->
+            {keep_state, State, [{reply, From, ok}]}
+    end;
+handle_handler_crash(From, _StreamId, State) ->
+    {keep_state, State, [{reply, From, {error, not_server}}]}.
+
 handle_set_stream_handler(From, StreamId, Pid, Opts, #state{streams = Streams} = State) ->
     case maps:find(StreamId, Streams) of
         {ok, #stream{recv_buffer = Buf, flow_control = OldFlow,
@@ -3519,6 +3592,8 @@ handle_stream_call(From, {send_trailers, StreamId, Trailers}, State) ->
     end);
 handle_stream_call(From, {cancel_stream, StreamId, ErrorCode}, State) ->
     handle_cancel_stream(From, StreamId, ErrorCode, State);
+handle_stream_call(From, {handler_crash, StreamId}, State) ->
+    handle_handler_crash(From, StreamId, State);
 handle_stream_call(From, {set_stream_handler, StreamId, Pid, Opts}, State) ->
     handle_set_stream_handler(From, StreamId, Pid, Opts, State);
 handle_stream_call(From, {unset_stream_handler, StreamId}, State) ->

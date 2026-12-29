@@ -18,6 +18,8 @@
 -define(END_HEADERS, 16#4).
 -define(ACK, 16#1).
 
+-define(INTERNAL_ERROR, 2).
+
 committed_response_test_() ->
     {setup,
      fun() -> {ok, _} = application:ensure_all_started(h2) end,
@@ -26,10 +28,16 @@ committed_response_test_() ->
        {timeout, 30, fun crash_after_zero_credit_respond/0}},
       {"handler crash after partial-credit buffered respond/5 does not corrupt body",
        {timeout, 30, fun crash_after_partial_credit_respond/0}},
-      {"handler crash before final headers (including after 103) still sends 500",
+      {"handler crash before final headers (including after 103, HEAD, zero credit) sends 500",
        {timeout, 30, fun crash_before_final_headers_sends_500/0}},
-      {"handler crash after committed 200 headers does not append 500 error body",
+      {"handler crash after committed 200 headers resets stream with INTERNAL_ERROR and frees slot (spawn & inline)",
        {timeout, 30, fun crash_after_committed_200_headers_no_500_body/0}},
+      {"handler crash after pending deferred trailers preserves response and drains cleanly",
+       {timeout, 30, fun crash_after_pending_trailers_preserves_response/0}},
+      {"handler crash after HEAD/204/304/closed/cancelled does nothing; incomplete CONNECT resets",
+       {timeout, 30, fun crash_on_no_content_closed_and_connect/0}},
+      {"repeated incomplete handler crashes do not trip MadeYouReset peer-abuse budget",
+       {timeout, 30, fun handler_crashes_do_not_burn_reset_budget/0}},
       {"send_data (blocking & non-blocking) and send_trailers after buffered respond/5 rejected",
        {timeout, 30, fun sends_after_buffered_respond_rejected/0}},
       {"send_data and send_trailers after buffered END_STREAM send_data rejected",
@@ -117,34 +125,219 @@ crash_before_final_headers_sends_500() ->
 
         {S3, Raw4} = send_req(Raw3, <<"GET">>, <<"/after-103">>, true),
         {F3, Raw5} = wait_stream_end(Raw4, S3),
-        {[H103, H500], _} = decode_all_headers(F3, Raw5),
+        {[H103, H500], Raw6} = decode_all_headers(F3, Raw5),
         ?assertEqual(<<"103">>, proplists:get_value(<<":status">>, H103)),
         ?assertEqual(<<"500">>, proplists:get_value(<<":status">>, H500)),
         ?assertEqual(<<"Internal Server Error">>,
-                     iolist_to_binary([P || {?DATA, _, S, P} <- F3, S =:= S3]))
+                     iolist_to_binary([P || {?DATA, _, S, P} <- F3, S =:= S3])),
+
+        %% HEAD crash before headers sends 500 with END_STREAM and no body.
+        {S5, Raw7} = send_req(Raw6, <<"HEAD">>, <<"/early-head">>, true),
+        {F5, Raw8} = wait_stream_end(Raw7, S5),
+        ?assertMatch([{?HEADERS, Fl, S5, _}] when Fl band ?END_STREAM =/= 0, F5),
+        {[H500Head], _} = decode_all_headers(F5, Raw8),
+        ?assertEqual(<<"500">>, proplists:get_value(<<":status">>, H500Head))
+    end),
+    %% Zero-credit crash before headers buffers 500 body and drains on WINDOW_UPDATE.
+    with_raw_client(0, Handler, fun(Raw0) ->
+        {S1, Raw1} = send_req(Raw0, <<"GET">>, <<"/zero-early">>, true),
+        timer:sleep(50),
+        ok = raw_send(Raw1, h2_frame:encode(h2_frame:window_update(S1, 1024))),
+        {F1, Raw2} = wait_stream_end(Raw1, S1),
+        {[H1], _} = decode_all_headers(F1, Raw2),
+        ?assertEqual(<<"500">>, proplists:get_value(<<":status">>, H1)),
+        ?assertEqual(<<"Internal Server Error">>,
+                     iolist_to_binary([P || {?DATA, _, S, P} <- F1, S =:= S1]))
     end).
 
 %% ---------------------------------------------------------------------------
-%% 4. Handler crash after committed 200 headers must NOT append 500 error body
+%% 4. Handler crash after committed 200 headers MUST reset stream with
+%%    INTERNAL_ERROR, release concurrency slot (max_concurrent_streams => 1),
+%%    keep stream counts exact, and allow immediate follow-up requests in both
+%%    spawn and inline modes (under both full and partial window credit).
 %% ---------------------------------------------------------------------------
 
 crash_after_committed_200_headers_no_500_body() ->
+    lists:foreach(fun({Mode, InitWin}) ->
+        Test = self(),
+        Ref = make_ref(),
+        Handler = fun(Conn, Sid, _M, Path, _H) ->
+            case Path of
+                <<"/mid">> ->
+                    Test ! {srv_conn, Ref, Conn},
+                    ok = h2:send_response(Conn, Sid, 200, [{<<"content-length">>, <<"5">>}]),
+                    ok = h2:send_data(Conn, Sid, <<"hi">>, false),
+                    error(boom_mid_body);
+                <<"/ok">> ->
+                    ok = h2:respond(Conn, Sid, 200, [], <<"follow-up-ok">>)
+            end
+        end,
+        ServerOpts = #{
+            transport => tcp,
+            handler => Handler,
+            handler_mode => Mode,
+            settings => #{max_concurrent_streams => 1}
+        },
+        with_raw_client_opts(InitWin, ServerOpts, fun(Raw0) ->
+            {Sid, Raw1} = send_req(Raw0, <<"GET">>, <<"/mid">>, true),
+            ServerConn = receive {srv_conn, Ref, C} -> C after 5000 -> error(no_srv_conn) end,
+            {Frames, RstCode, Raw2} = wait_stream_rst(Raw1, Sid),
+            ?assertEqual(?INTERNAL_ERROR, RstCode),
+            {[Dec], Raw3} = decode_all_headers(Frames, Raw2),
+            ?assertEqual(<<"200">>, proplists:get_value(<<":status">>, Dec)),
+            Data = iolist_to_binary([P || {?DATA, _, S, P} <- Frames, S =:= Sid]),
+            ExpectedData = case InitWin of
+                65535 -> <<"hi">>;
+                1     -> <<"h">>
+            end,
+            ?assertEqual(ExpectedData, Data),
+            ?assertEqual(ok, h2_connection:verify_stream_counts(ServerConn)),
+
+            %% Concurrency slot (max_concurrent_streams = 1) must be free now:
+            %% a follow-up request on the same connection succeeds immediately.
+            {Sid2, Raw4} = send_req(Raw3, <<"GET">>, <<"/ok">>, true),
+            case InitWin of
+                1 -> ok = raw_send(Raw4, h2_frame:encode(h2_frame:window_update(Sid2, 1024)));
+                _ -> ok
+            end,
+            {Frames2, Raw5} = wait_stream_end(Raw4, Sid2),
+            {[Dec2], _} = decode_all_headers(Frames2, Raw5),
+            ?assertEqual(<<"200">>, proplists:get_value(<<":status">>, Dec2)),
+            ?assertEqual(<<"follow-up-ok">>,
+                         iolist_to_binary([P || {?DATA, _, S, P} <- Frames2, S =:= Sid2])),
+            ?assertEqual(ok, h2_connection:verify_stream_counts(ServerConn))
+        end)
+    end, [{spawn, 65535}, {inline, 65535}, {spawn, 1}, {inline, 1}]).
+
+%% ---------------------------------------------------------------------------
+%% 4b. Handler crash after pending deferred trailers preserves the response
+%% ---------------------------------------------------------------------------
+
+crash_after_pending_trailers_preserves_response() ->
     Test = self(),
     Ref = make_ref(),
     Handler = fun(Conn, Sid, _M, _P, _H) ->
-        ok = h2:send_response(Conn, Sid, 200, [{<<"content-length">>, <<"5">>}]),
-        ok = h2:send_data(Conn, Sid, <<"hi">>, false),
-        Test ! {sent_partial, Ref, Sid},
-        error(boom_mid_body)
+        Test ! {srv_conn, Ref, Conn},
+        ok = h2:send_response(Conn, Sid, 200, []),
+        ok = h2:send_data(Conn, Sid, <<"body">>, false),
+        ok = h2:send_trailers(Conn, Sid, [{<<"grpc-status">>, <<"0">>}]),
+        error(boom_after_trailers)
     end,
-    with_raw_client(65535, Handler, fun(Raw0) ->
-        {Sid, Raw1} = send_req(Raw0, <<"GET">>, <<"/mid">>, true),
-        receive {sent_partial, Ref, Sid} -> ok after 5000 -> error(no_partial) end,
-        {Frames, Raw2} = collect_for_ms(Raw1, Sid, 200),
-        {[Dec], _} = decode_all_headers(Frames, Raw2),
-        ?assertEqual(<<"200">>, proplists:get_value(<<":status">>, Dec)),
-        Data = iolist_to_binary([P || {?DATA, _, S, P} <- Frames, S =:= Sid]),
-        ?assertEqual(<<"hi">>, Data)
+    with_raw_client(0, Handler, fun(Raw0) ->
+        {Sid, Raw1} = send_req(Raw0, <<"GET">>, <<"/tr">>, true),
+        ServerConn = receive {srv_conn, Ref, C} -> C after 5000 -> error(no_srv_conn) end,
+        timer:sleep(80),
+        ok = raw_send(Raw1, h2_frame:encode(h2_frame:window_update(Sid, 1024))),
+        {Frames, Raw2} = wait_stream_end(Raw1, Sid),
+        ?assertMatch([{?HEADERS, _, Sid, _},
+                      {?DATA, DFlags, Sid, <<"body">>},
+                      {?HEADERS, TFlags, Sid, _}]
+                     when (DFlags band ?END_STREAM =:= 0) andalso
+                          (TFlags band ?END_STREAM =/= 0),
+                     Frames),
+        {[HResp, HTr], _} = decode_all_headers(Frames, Raw2),
+        ?assertEqual(<<"200">>, proplists:get_value(<<":status">>, HResp)),
+        ?assertEqual([{<<"grpc-status">>, <<"0">>}], HTr),
+        ?assertEqual(ok, h2_connection:verify_stream_counts(ServerConn))
+    end).
+
+%% ---------------------------------------------------------------------------
+%% 4c. Crash after HEAD/204/304/cancelled is a clean no-op; incomplete CONNECT
+%%     resets with INTERNAL_ERROR and frees the slot
+%% ---------------------------------------------------------------------------
+
+crash_on_no_content_closed_and_connect() ->
+    Test = self(),
+    Ref = make_ref(),
+    Handler = fun(Conn, Sid, Method, Path, _H) ->
+        Test ! {srv_conn, Ref, Conn},
+        case {Method, Path} of
+            {<<"HEAD">>, _} ->
+                ok = h2:send_response(Conn, Sid, 200, [{<<"content-length">>, <<"4">>}]),
+                error(boom_head_done);
+            {_, <<"/204">>} ->
+                ok = h2:send_response(Conn, Sid, 204, []),
+                error(boom_204_done);
+            {_, <<"/304">>} ->
+                ok = h2:send_response(Conn, Sid, 304, []),
+                error(boom_304_done);
+            {_, <<"/cancelled">>} ->
+                ok = h2:cancel(Conn, Sid, cancel),
+                error(boom_after_cancel);
+            {<<"CONNECT">>, _} ->
+                ok = h2:send_response(Conn, Sid, 200, []),
+                error(boom_incomplete_connect);
+            {_, <<"/ok">>} ->
+                ok = h2:respond(Conn, Sid, 200, [], <<"ok">>)
+        end
+    end,
+    ServerOpts = #{
+        transport => tcp,
+        handler => Handler,
+        settings => #{max_concurrent_streams => 1}
+    },
+    with_raw_client_opts(65535, ServerOpts, fun(Raw0) ->
+        %% HEAD / 204 / 304: complete on HEADERS, crash does not send RST_STREAM.
+        {S1, Raw1} = send_req(Raw0, <<"HEAD">>, <<"/h">>, true),
+        ServerConn = receive {srv_conn, Ref, C} -> C after 5000 -> error(no_srv_conn) end,
+        {F1, Raw2} = wait_stream_end(Raw1, S1),
+        ?assertMatch([{?HEADERS, Fl, S1, _}] when Fl band ?END_STREAM =/= 0, F1),
+
+        {S3, Raw3} = send_req(Raw2, <<"GET">>, <<"/204">>, true),
+        {F3, Raw4} = wait_stream_end(Raw3, S3),
+        ?assertMatch([{?HEADERS, Fl, S3, _}] when Fl band ?END_STREAM =/= 0, F3),
+
+        {S5, Raw5} = send_req(Raw4, <<"GET">>, <<"/304">>, true),
+        {F5, Raw6} = wait_stream_end(Raw5, S5),
+        ?assertMatch([{?HEADERS, Fl, S5, _}] when Fl band ?END_STREAM =/= 0, F5),
+
+        %% Already cancelled: single RST(CANCEL = 8), no second RST(INTERNAL_ERROR).
+        {S7, Raw7} = send_req(Raw6, <<"GET">>, <<"/cancelled">>, true),
+        {[], 8, Raw8} = wait_stream_rst(Raw7, S7),
+
+        %% Incomplete CONNECT 200 tunnel: reset with INTERNAL_ERROR, frees slot.
+        {S9, Raw9} = send_connect(Raw8),
+        {F9, ?INTERNAL_ERROR, Raw10} = wait_stream_rst(Raw9, S9),
+        ?assertMatch([{?HEADERS, _, S9, _}], F9),
+
+        %% Follow-up request still succeeds on max_concurrent_streams = 1.
+        {S11, Raw11} = send_req(Raw10, <<"GET">>, <<"/ok">>, true),
+        {F11, _} = wait_stream_end(Raw11, S11),
+        ?assertEqual(<<"ok">>, iolist_to_binary([P || {?DATA, _, S, P} <- F11, S =:= S11])),
+        ?assertEqual(ok, h2_connection:verify_stream_counts(ServerConn))
+    end).
+
+%% ---------------------------------------------------------------------------
+%% 4d. 110 incomplete handler crashes (> 100/s MadeYouReset cap) must NOT count
+%%     against the peer-abuse reset budget or tear down the connection
+%% ---------------------------------------------------------------------------
+
+handler_crashes_do_not_burn_reset_budget() ->
+    Handler = fun(Conn, Sid, _M, Path, _H) ->
+        case Path of
+            <<"/crash">> ->
+                ok = h2:send_response(Conn, Sid, 200, []),
+                error(handler_fault);
+            <<"/ok">> ->
+                ok = h2:respond(Conn, Sid, 200, [], <<"still-alive">>)
+        end
+    end,
+    ServerOpts = #{
+        transport => tcp,
+        handler => Handler,
+        handler_mode => inline,
+        settings => #{max_concurrent_streams => 1}
+    },
+    with_raw_client_opts(65535, ServerOpts, fun(Raw0) ->
+        RawN = lists:foldl(fun(_, Raw) ->
+            {Sid, R1} = send_req(Raw, <<"GET">>, <<"/crash">>, true),
+            {_Frames, ?INTERNAL_ERROR, R2} = wait_stream_rst(R1, Sid),
+            R2
+        end, Raw0, lists:seq(1, 110)),
+        {LastSid, RawLast} = send_req(RawN, <<"GET">>, <<"/ok">>, true),
+        {Frames, _} = wait_stream_end(RawLast, LastSid),
+        ?assertEqual(<<"still-alive">>,
+                     iolist_to_binary([P || {?DATA, _, S, P} <- Frames, S =:= LastSid]))
     end).
 
 %% ---------------------------------------------------------------------------
@@ -322,7 +515,10 @@ valid_streaming_no_content_and_connect_preserved() ->
 %% ---------------------------------------------------------------------------
 
 with_raw_client(InitialWindow, Handler, Fun) ->
-    {ok, Server} = h2:start_server(0, #{transport => tcp, handler => Handler}),
+    with_raw_client_opts(InitialWindow, #{transport => tcp, handler => Handler}, Fun).
+
+with_raw_client_opts(InitialWindow, ServerOpts, Fun) ->
+    {ok, Server} = h2:start_server(0, ServerOpts),
     Port = h2:server_port(Server),
     {ok, Sock} = gen_tcp:connect("127.0.0.1", Port,
                                  [binary, {active, false}, {packet, raw}, {nodelay, true}], 5000),
@@ -388,24 +584,18 @@ wait_stream_end(Raw, Sid, Acc) ->
             wait_stream_end(Raw1, Sid, Acc)
     end.
 
-collect_for_ms(Raw, Sid, Ms) ->
-    Deadline = erlang:monotonic_time(millisecond) + Ms,
-    collect_for_ms_loop(Raw, Sid, Deadline, []).
+wait_stream_rst(Raw, Sid) ->
+    wait_stream_rst(Raw, Sid, []).
 
-collect_for_ms_loop(Raw, Sid, Deadline, Acc) ->
-    Rem = Deadline - erlang:monotonic_time(millisecond),
-    case Rem =< 0 of
-        true ->
-            {lists:reverse(Acc), Raw};
-        false ->
-            case next_frame_opt(Raw, Rem) of
-                {ok, {T, _, Sid, _} = F, Raw1} when T =:= ?HEADERS; T =:= ?DATA ->
-                    collect_for_ms_loop(Raw1, Sid, Deadline, [F | Acc]);
-                {ok, _Other, Raw1} ->
-                    collect_for_ms_loop(Raw1, Sid, Deadline, Acc);
-                timeout ->
-                    {lists:reverse(Acc), Raw}
-            end
+wait_stream_rst(Raw, Sid, Acc) ->
+    {Frame, Raw1} = next_frame(Raw, 5000),
+    case Frame of
+        {?RST_STREAM, _, Sid, <<Code:32>>} ->
+            {lists:reverse(Acc), Code, Raw1};
+        {T, _, Sid, _} when T =:= ?HEADERS; T =:= ?DATA ->
+            wait_stream_rst(Raw1, Sid, [Frame | Acc]);
+        _ ->
+            wait_stream_rst(Raw1, Sid, Acc)
     end.
 
 decode_all_headers(Frames, #{dec := Dec0} = Raw) ->
