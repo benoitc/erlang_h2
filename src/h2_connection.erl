@@ -2683,8 +2683,15 @@ handle_respond(From, StreamId, Status, Headers, Body, #state{mode = server} = St
                 {ok, State1, BatchReplies} ->
                     {keep_state, State1, BatchReplies ++ [{reply, From, Reply}]};
                 {error, Reason, ErrReplies, State1} ->
+                    %% Never hand `need_fallback' back when the connection is
+                    %% stopping: h2:respond/5 would retry against the dying
+                    %% gen_statem instead of returning the transport failure.
+                    CallerReply = case Reply of
+                        need_fallback -> {error, Reason};
+                        _             -> Reply
+                    end,
                     {stop_and_reply, {shutdown, {send_failed, Reason}},
-                     ErrReplies ++ [{reply, From, Reply}], State1}
+                     ErrReplies ++ [{reply, From, CallerReply}], State1}
             end
     end;
 handle_respond(From, _StreamId, _Status, _Headers, _Body, State) ->
@@ -2831,20 +2838,21 @@ stage_respond(StreamId, Status, Headers, Body,
                      conn_window_size = ConnWindow,
                      peer_max_frame_size = MaxFrameSize} = State) ->
     case maps:find(StreamId, Streams) of
-        _ when Status >= 100, Status < 200, Status =/= 101 ->
+        _ when Status =:= 101 ->
+            %% RFC 9113 §8.6: HTTP/2 MUST NOT generate 101 Switching Protocols.
+            {reply_only, {error, status_101_forbidden}};
+        _ when Status >= 100, Status < 200 ->
             %% respond/5 sends a complete response; a 1xx is interim and
             %% goes through send_response/4 (RFC 9110 §15.2).
             {reply_only, {error, informational_status}};
         {ok, #stream{state = St, response_seen_final = true}}
-          when (St == open orelse St == half_closed_remote)
-               andalso Status =/= 101 ->
+          when St == open; St == half_closed_remote ->
             %% RFC 9113 §8.1: reject a second final response without touching
             %% pending body data, response state, windows, or HPACK context.
             {reply_only, {error, final_response_sent}};
         {ok, #stream{state = St, request_method = ReqMethod,
                      window_size = StreamWindow} = Stream}
           when (St == open orelse St == half_closed_remote)
-               andalso Status =/= 101
                andalso ReqMethod =/= <<"CONNECT">> ->
             AllHeaders = [{<<":status">>, integer_to_binary(Status)}
                           | h2_headers:outbound_response_headers(Status, Headers)],
@@ -2927,9 +2935,13 @@ stage_respond(StreamId, Status, Headers, Body,
                             {reply_only, need_fallback}
                     end
             end;
-        {ok, _} ->
-            %% Wrong stream state: let the granular path produce the right error.
+        {ok, #stream{state = St, request_method = <<"CONNECT">>}}
+          when St == open; St == half_closed_remote ->
+            %% CONNECT tunnel promotion and banned-header checks live on the
+            %% granular path.
             {reply_only, need_fallback};
+        {ok, _} ->
+            {reply_only, {error, invalid_stream_state}};
         error ->
             {reply_only, {error, unknown_stream}}
     end.
