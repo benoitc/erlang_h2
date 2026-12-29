@@ -348,8 +348,12 @@
     %% flow-control mode from byte 0 (closing the race before set_stream_handler).
     %% `default_stream_handler = Pid' routes per-stream events for streams
     %% without a per-stream handler directly to Pid instead of buffering.
+    %% `request_end_stream = true' emits `{request, Sid, Method, Path, Headers,
+    %% EndStream}' and skips the synthetic trailing `{data, Sid, <<>>, true}'
+    %% when EndStream is true.
     default_flow_control = auto :: auto | manual,
-    default_stream_handler :: pid() | undefined
+    default_stream_handler :: pid() | undefined,
+    request_end_stream = false :: boolean()
 }).
 
 %% ============================================================================
@@ -383,10 +387,10 @@ start_link(Mode, Socket, Owner, Opts) ->
 
 %% @doc Check the connection options a caller can get wrong:
 %% `connection_window_size', `max_body_size', `goaway_timeout',
-%% `flow_control' and `stream_handler'. start/4 and start_link/4 call it, so
-%% do the h2 calls that would otherwise open or take a socket first. Checked
-%% before the start rather than in init/1: a failing init/1 logs a crash
-%% report for what is a caller error.
+%% `flow_control', `stream_handler' and `request_end_stream'. start/4 and
+%% start_link/4 call it, so do the h2 calls that would otherwise open or take a
+%% socket first. Checked before the start rather than in init/1: a failing
+%% init/1 logs a crash report for what is a caller error.
 -spec check_opts(map()) -> ok | {error, term()}.
 check_opts(Opts) ->
     case maps:get(connection_window_size, Opts, ?DEFAULT_INITIAL_WINDOW_SIZE) of
@@ -408,12 +412,18 @@ check_embedder_opts(Opts) ->
     case maps:get(flow_control, Opts, auto) of
         FC when FC =:= auto; FC =:= manual ->
             case maps:get(stream_handler, Opts, undefined) of
-                undefined -> ok;
-                Pid when is_pid(Pid) -> ok;
+                undefined -> check_request_end_stream_opt(Opts);
+                Pid when is_pid(Pid) -> check_request_end_stream_opt(Opts);
                 BadPid -> {error, {invalid_option, {stream_handler, BadPid}}}
             end;
         BadFC ->
             {error, {invalid_option, {flow_control, BadFC}}}
+    end.
+
+check_request_end_stream_opt(Opts) ->
+    case maps:get(request_end_stream, Opts, false) of
+        B when is_boolean(B) -> ok;
+        Bad -> {error, {invalid_option, {request_end_stream, Bad}}}
     end.
 
 %% @doc Wait for the connection to reach connected state.
@@ -746,6 +756,10 @@ init({Mode, Socket, Owner, Opts}) ->
         default_stream_handler = case Mode of
             server -> maps:get(stream_handler, Opts, undefined);
             client -> undefined
+        end,
+        request_end_stream = case Mode of
+            server -> maps:get(request_end_stream, Opts, false) =:= true;
+            client -> false
         end
     },
 
@@ -1921,14 +1935,17 @@ handle_server_initial(StreamId, Stream, Headers, Protocol, EndStream, State) ->
     end.
 
 commit_server_initial(StreamId, Stream, Headers, Protocol, ExpectedCL, EndStream,
-                      #state{default_stream_handler = DefaultHandler} = State) ->
+                      #state{default_stream_handler = DefaultHandler,
+                             request_end_stream = ReqEndStream} = State) ->
     {Method, Path, OtherHeaders} = h2_headers:extract_request_headers(Headers),
-    %% END_STREAM on the request HEADERS means the request has no body. Emit
-    %% the trailing empty DATA event (buffered until a stream handler
-    %% registers, or sent to default_stream_handler if configured) so handlers
-    %% waiting on end-of-stream don't hang. Mirrors finalize_client_initial
-    %% and quic_h3.
-    RecvBuf = case EndStream andalso DefaultHandler =:= undefined of
+    %% END_STREAM on the request HEADERS means the request has no body. Unless
+    %% `request_end_stream => true' carries EndStream inline on the `request'
+    %% event, emit the trailing empty DATA event (buffered until a stream
+    %% handler registers, or sent to default_stream_handler if configured) so
+    %% handlers waiting on end-of-stream don't hang. Mirrors
+    %% finalize_client_initial and quic_h3.
+    EmitSyntheticEnd = EndStream andalso not ReqEndStream,
+    RecvBuf = case EmitSyntheticEnd andalso DefaultHandler =:= undefined of
         true  -> [{data, StreamId, <<>>, true} | Stream#stream.recv_buffer];
         false -> Stream#stream.recv_buffer
     end,
@@ -1947,8 +1964,12 @@ commit_server_initial(StreamId, Stream, Headers, Protocol, ExpectedCL, EndStream
     State1 = put_stream(StreamId, Stream1, State),
     State2 = State1#state{last_peer_stream_id =
                             max(StreamId, State1#state.last_peer_stream_id)},
-    notify_owner({h2, self(), {request, StreamId, Method, Path, OtherHeaders}}, State2),
-    case EndStream andalso is_pid(DefaultHandler) of
+    ReqEvent = case ReqEndStream of
+        true  -> {request, StreamId, Method, Path, OtherHeaders, EndStream};
+        false -> {request, StreamId, Method, Path, OtherHeaders}
+    end,
+    notify_owner({h2, self(), ReqEvent}, State2),
+    case EmitSyntheticEnd andalso is_pid(DefaultHandler) of
         true ->
             _ = DefaultHandler ! {h2, self(), {data, StreamId, <<>>, true}},
             {ok, connected, State2};

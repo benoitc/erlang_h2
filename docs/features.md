@@ -92,6 +92,8 @@ See the README for usage snippets and `src/h2.erl` for full edoc.
 
 ```erlang
 {h2, Conn, connected}
+{h2, Conn, {request, StreamId, Method, Path, Headers}}             %% server owner (default)
+{h2, Conn, {request, StreamId, Method, Path, Headers, EndStream}}  %% server owner with request_end_stream => true
 {h2, Conn, {response, StreamId, Status, Headers}}
 {h2, Conn, {informational, StreamId, Status, Headers}}    %% 1xx interim
 {h2, Conn, {data, StreamId, Data, EndStream}}
@@ -110,6 +112,8 @@ All per-stream events (`response`, `informational`, `data`, `trailers`, `stream_
 ### Server dispatch and transport options
 
 - **Dispatch mode (`handler_mode`):** `spawn` (default) spawns a process per request in the server connection owner loop; `inline` calls the handler directly in the owner loop without spawning an intermediate process (must not block, so request dispatch, `peer_settings`, and `goaway` handling on that connection do not stall).
+- **Per-connection event loop (`connection_handler`):** `connection_handler => fun((Conn, ConnInfo) -> any())` (supported in both `h2:start_server/2,3` and `h2:serve_socket/2`; `handler` is optional when provided) runs a single embedder-owned event loop inside the connection owner process with `trap_exit` enabled and `stream_handler => self()` auto-wired (unless `stream_handler` is set explicitly), delivering `{request, ...}` and stream/connection events in strict FIFO order while honoring `flow_control => manual` from byte 0 and per-stream `set_stream_handler/3,4` overrides.
+- **Bodyless-request fast path (`request_end_stream`):** `request_end_stream => true` (default `false`) emits `{h2, Conn, {request, StreamId, Method, Path, Headers, EndStream}}` and skips emitting or buffering the synthetic trailing `{data, StreamId, <<>>, true}` when `EndStream =:= true`.
 - **Handler metadata and callbacks:** 6-arity handlers (`fun/6` or `Mod:handle_request/6`, preferred over `Mod:handle_request/5`) receive cached `ConnInfo = #{peer := Peer, peercert := PeerCert}` read once at connection startup.
 - **Connection-wide receive defaults:** `flow_control => manual` enables manual receive flow control from byte 0 of every accepted stream; `stream_handler => Pid` sets a default per-stream event receiver (overridable per stream with `set_stream_handler/3,4`).
 - **`TCP_NODELAY`:** enabled by default on built-in TLS and cleartext server listeners (`ssl_opts => [{nodelay, false}]` overrides on TLS listeners; cleartext TCP listeners always enable `{nodelay, true}`; `serve_socket/2` leaves socket options to the caller).

@@ -174,10 +174,28 @@
     %% A 5-arity or 6-arity fun, or a module exporting handle_request/5 or
     %% handle_request/6 (and optionally handle_peer_settings/2). A 6-arity
     %% handler receives cached `ConnInfo = #{peer := Peer, peercert := PeerCert}'
-    %% without per-request peername/peercert calls.
-    handler := fun((connection(), stream_id(), binary(), binary(), headers()) -> any())
+    %% without per-request peername/peercert calls. Required unless
+    %% `connection_handler' is provided.
+    handler => fun((connection(), stream_id(), binary(), binary(), headers()) -> any())
              | fun((connection(), stream_id(), binary(), binary(), headers(), conn_info()) -> any())
              | module(),
+    %% Optional per-connection event loop fun taking `(Conn, ConnInfo)'. When
+    %% supplied, `handler' is not required (and ignored if present). The
+    %% connection owner process keeps `trap_exit' enabled, auto-wires
+    %% `stream_handler => self()' (unless `stream_handler' was explicitly set),
+    %% activates `Conn', and invokes `ConnHandler(Conn, ConnInfo)' directly so
+    %% the loop receives `{request, ...}', per-stream events (`{data, ...}',
+    %% `{trailers, ...}', `{stream_reset, ...}'), connection events
+    %% (`connected', `{peer_settings, ...}', `{goaway, ...}', `{closed, ...}'),
+    %% and `{'EXIT', Conn, Reason}' in FIFO arrival order. Honors
+    %% `flow_control => manual' from byte 0 and per-stream
+    %% `set_stream_handler/3,4' overrides.
+    connection_handler => fun((connection(), conn_info()) -> any()),
+    %% Opt-in fast path for bodyless requests (default `false'). When `true',
+    %% server `{request, StreamId, Method, Path, Headers, EndStream}' events
+    %% carry `EndStream' inline and skip emitting or buffering the synthetic
+    %% trailing `{data, StreamId, <<>>, true}' when `EndStream =:= true'.
+    request_end_stream => boolean(),
     %% How the server connection owner loop invokes `handler'. `spawn'
     %% (default) runs each request in a new unlinked process; `inline' invokes
     %% the handler directly in the owner loop without spawning an extra process
@@ -505,17 +523,34 @@ check_server_opts(Opts) ->
     case h2_connection:check_opts(Opts) of
         ok ->
             case maps:get(handler_mode, Opts, spawn) of
-                spawn  -> ok;
-                inline -> ok;
+                spawn  -> check_connection_handler_opt(Opts);
+                inline -> check_connection_handler_opt(Opts);
                 Bad    -> {error, {invalid_option, {handler_mode, Bad}}}
             end;
         {error, _} = Error ->
             Error
     end.
 
+check_connection_handler_opt(Opts) ->
+    case maps:find(connection_handler, Opts) of
+        error -> ok;
+        {ok, Fun} when is_function(Fun, 2) -> ok;
+        {ok, Bad} -> {error, {invalid_option, {connection_handler, Bad}}}
+    end.
+
+resolve_server_handler(Opts) ->
+    case maps:find(connection_handler, Opts) of
+        {ok, ConnHandler} -> {ok, {connection_handler, ConnHandler}};
+        error ->
+            case maps:find(handler, Opts) of
+                {ok, Handler} -> {ok, {request_handler, Handler}};
+                error -> error
+            end
+    end.
+
 start_server_ssl(Port, Opts) ->
-    case {maps:find(cert, Opts), maps:find(key, Opts), maps:find(handler, Opts)} of
-        {{ok, Cert}, {ok, Key}, {ok, Handler}} ->
+    case {maps:find(cert, Opts), maps:find(key, Opts), resolve_server_handler(Opts)} of
+        {{ok, Cert}, {ok, Key}, {ok, ServerHandler}} ->
             case build_server_ssl_opts(Cert, Key, Opts) of
                 {error, _} = OptsErr -> OptsErr;
                 {ok, SSLOpts} ->
@@ -526,7 +561,7 @@ start_server_ssl(Port, Opts) ->
                     Ref = make_ref(),
                     ServerState = #{
                         listen_socket => ListenSocket,
-                        handler => Handler,
+                        handler => ServerHandler,
                         handler_mode => maps:get(handler_mode, Opts, spawn),
                         conn_opts => conn_opts(Opts),
                         ref => Ref
@@ -584,8 +619,8 @@ build_server_ssl_opts(Cert, Key, Opts) ->
 
 %% Cleartext (h2c over TCP, prior-knowledge) server listener.
 start_server_tcp(Port, Opts) ->
-    case maps:find(handler, Opts) of
-        {ok, Handler} ->
+    case resolve_server_handler(Opts) of
+        {ok, ServerHandler} ->
             NumAcceptors = maps:get(acceptors, Opts, erlang:system_info(schedulers)),
             TCPOpts = [
                 {reuseaddr, true},
@@ -601,7 +636,7 @@ start_server_tcp(Port, Opts) ->
                     Ref = make_ref(),
                     ServerState = #{
                         listen_socket => ListenSocket,
-                        handler => Handler,
+                        handler => ServerHandler,
                         handler_mode => maps:get(handler_mode, Opts, spawn),
                         conn_opts => conn_opts(Opts),
                         ref => Ref
@@ -665,11 +700,12 @@ server_port({_, _, Port}) -> Port.
 %% `h2' connections here while dispatching `http/1.1' to your own stack. One
 %% port, one certificate, one acceptor pool, both protocols. `Opts' is the same
 %% `server_opts()' map `start_server/2' takes. It reads `handler',
-%% `handler_mode', and the connection options (`settings',
+%% `connection_handler', `handler_mode', and the connection options (`settings',
 %% `enable_connect_protocol', `connection_window_size',
 %% `notify_peer_settings', `max_body_size', `goaway_timeout',
-%% `flow_control', `stream_handler'), derived through the same code the
-%% built-in acceptor uses; the listener keys are the caller's business.
+%% `flow_control', `stream_handler', `request_end_stream'), derived through the
+%% same code the built-in acceptor uses; the listener keys are the caller's
+%% business.
 %%
 %% ```
 %% {ok, Sock}   = ssl:transport_accept(Listen),
@@ -714,10 +750,10 @@ server_port({_, _, Port}) -> Port.
 serve_socket(Socket, Opts) ->
     %% A bad option is refused before the socket is touched, so it stays the
     %% caller's, as for any other error.
-    case {check_server_opts(Opts), maps:find(handler, Opts)} of
+    case {check_server_opts(Opts), resolve_server_handler(Opts)} of
         {{error, _} = Error, _} ->
             Error;
-        {ok, {ok, Handler}} ->
+        {ok, {ok, ServerHandler}} ->
             Transport = case is_ssl_socket(Socket) of
                 true -> ssl;
                 false -> gen_tcp
@@ -728,7 +764,7 @@ serve_socket(Socket, Opts) ->
             Pid = spawn_link(fun() ->
                 receive
                     {socket_ready, Sock} ->
-                        handle_server_connection(Sock, Handler, ConnOpts,
+                        handle_server_connection(Sock, ServerHandler, ConnOpts,
                                                  Transport, HandlerMode);
                     {socket_transfer_failed, _} ->
                         ok
@@ -831,16 +867,26 @@ accept_handshake(Socket, Handler, ConnOpts, HandlerMode) ->
 conn_opts(Opts) ->
     maps:merge(maps:with([connection_window_size, notify_peer_settings,
                           max_body_size, goaway_timeout,
-                          flow_control, stream_handler], Opts),
+                          flow_control, stream_handler,
+                          request_end_stream], Opts),
                #{settings => maps:get(settings, Opts, #{}),
                  enable_connect_protocol => maps:get(enable_connect_protocol, Opts, false)}).
 
-handle_server_connection(Socket, Handler, ConnOpts, Transport, HandlerMode) ->
+handle_server_connection(Socket, ServerHandler, ConnOpts0, Transport, HandlerMode) ->
     TransferFn = case Transport of
         ssl -> fun ssl:controlling_process/2;
         gen_tcp -> fun gen_tcp:controlling_process/2
     end,
-    HandlerKind = resolve_handler_kind(Handler),
+    {ConnOpts, Dispatch} = case ServerHandler of
+        {connection_handler, CFun} ->
+            Opts1 = case maps:is_key(stream_handler, ConnOpts0) of
+                true  -> ConnOpts0;
+                false -> ConnOpts0#{stream_handler => self()}
+            end,
+            {Opts1, {connection_handler, CFun}};
+        {request_handler, RHandler} ->
+            {ConnOpts0, {request_handler, resolve_handler_kind(RHandler), RHandler}}
+    end,
     %% Trap exits so the connection's own exit arrives as a message: a clean
     %% end (peer close, drained GOAWAY) ends this process `normal', as
     %% serve_socket/2 documents, and an abnormal one is passed on.
@@ -854,8 +900,13 @@ handle_server_connection(Socket, Handler, ConnOpts, Transport, HandlerMode) ->
                         peercert => h2_connection:peercert(Conn)
                     },
                     _ = h2_connection:activate(Conn),
-                    server_connection_loop(Conn, HandlerKind, Handler,
-                                           HandlerMode, ConnInfo);
+                    case Dispatch of
+                        {connection_handler, ConnHandler} ->
+                            ConnHandler(Conn, ConnInfo);
+                        {request_handler, HandlerKind, Handler} ->
+                            server_connection_loop(Conn, HandlerKind, Handler,
+                                                   HandlerMode, ConnInfo)
+                    end;
                 {error, _} ->
                     ignore_errors(fun() -> h2_connection:close(Conn) end),
                     ignore_errors(fun() -> close_socket(Transport, Socket) end)
@@ -902,6 +953,10 @@ tcp_acceptor_loop_inner(#{listen_socket := ListenSocket, handler := Handler,
 server_connection_loop(Conn, HandlerKind, Handler, HandlerMode, ConnInfo) ->
     receive
         {h2, Conn, {request, StreamId, Method, Path, Headers}} ->
+            dispatch_request(HandlerMode, HandlerKind, Handler, Conn,
+                             StreamId, Method, Path, Headers, ConnInfo),
+            server_connection_loop(Conn, HandlerKind, Handler, HandlerMode, ConnInfo);
+        {h2, Conn, {request, StreamId, Method, Path, Headers, _EndStream}} ->
             dispatch_request(HandlerMode, HandlerKind, Handler, Conn,
                              StreamId, Method, Path, Headers, ConnInfo),
             server_connection_loop(Conn, HandlerKind, Handler, HandlerMode, ConnInfo);

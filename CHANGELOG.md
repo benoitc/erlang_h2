@@ -2,6 +2,20 @@
 
 All notable changes to `h2` are documented here. This project follows [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Added
+
+- Servers now accept an optional per-connection event loop callback
+  (`connection_handler`) in both built-in listeners and externally accepted
+  sockets, letting embedders handle requests, body chunks, trailers, resets,
+  and connection shutdowns in one process in arrival order without spawning a
+  process or registering a stream handler per request. Existing manual flow
+  control and per-stream handler overrides continue to work alongside it.
+- Servers now accept an opt-in `request_end_stream` option that delivers the
+  end-of-stream flag directly on request notifications and skips the extra
+  synthetic empty data event for requests with no body.
+
 ## [0.21.2] - 2026-12-29
 
 ### Fixed

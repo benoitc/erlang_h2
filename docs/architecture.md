@@ -32,6 +32,13 @@ Everything else talks to that process:
   request. With `handler_mode => inline`, the owner loop invokes it directly
   without spawning an intermediate process; inline handlers must not block the
   owner loop (spawn your own worker for blocking or streaming work).
+- A **connection handler** (`connection_handler => fun((Conn, ConnInfo) -> any())`)
+  replaces the built-in server owner loop altogether. The connection owner
+  process traps exits, defaults `stream_handler => self()` unless the caller
+  set one, activates `Conn`, and calls the fun directly so one per-connection
+  loop receives `{request, ...}`, per-stream events (`data`, `trailers`,
+  `stream_reset`), connection events (`connected`, `peer_settings`, `goaway`,
+  `closed`), and `{'EXIT', Conn, Reason}` in FIFO arrival order.
 
 Callers never touch the socket. They call `h2:send_response/4`,
 `h2:send_data/4`, `h2:respond/5` and so on, which are synchronous calls into
@@ -126,11 +133,18 @@ Every per-stream event (`response`, `informational`, `data`, `trailers`,
 3. Client connection, no per-stream handler: the owner gets the event.
 4. Server connection, connection-wide `stream_handler => Pid` set: `Pid` gets
    the event directly (no buffering, including the trailing
-   `{data, Sid, <<>>, true}` when a request HEADERS carries `END_STREAM`).
+   `{data, Sid, <<>>, true}` when a request HEADERS carries `END_STREAM`,
+   unless `request_end_stream => true` is set).
    A per-stream `set_stream_handler/3,4` overrides it for that stream, and
    `unset_stream_handler/2` reverts to it.
 5. Server connection, no handler: the event is buffered (including the trailing
-   empty `data` event for bodyless requests).
+   empty `data` event for bodyless requests, unless `request_end_stream => true`
+   is set).
+
+With `request_end_stream => true`, server request notifications carry
+`EndStream` inline (`{request, Sid, Method, Path, Headers, EndStream}`) and
+skip emitting or buffering the synthetic trailing `{data, Sid, <<>>, true}`
+when `EndStream =:= true`.
 
 Buffered per-stream events (`response`, `informational`, `data`, `trailers`,
 `stream_reset`) are replayed in arrival order when a handler registers via

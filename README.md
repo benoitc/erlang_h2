@@ -179,12 +179,14 @@ Options to `h2:start_server/2,3`:
 #{cert                    := binary() | string(),
   key                     := binary() | string(),
   cacerts                 => [binary()],
-  handler                 := fun((Conn, StreamId, Method, Path, Headers) -> any())
+  handler                 => fun((Conn, StreamId, Method, Path, Headers) -> any())
                            | fun((Conn, StreamId, Method, Path, Headers, ConnInfo) -> any())
                            | module(),
+  connection_handler      => fun((Conn, ConnInfo) -> any()),
   handler_mode            => spawn | inline,      %% default: spawn
   flow_control            => auto | manual,       %% default: auto (connection-wide)
   stream_handler          => pid(),               %% default stream-event receiver
+  request_end_stream      => boolean(),           %% default: false
   settings                => h2_settings:settings(),
   acceptors               => pos_integer(),       %% default: schedulers
   backlog                 => pos_integer(),       %% listen queue, default: 1024
@@ -222,6 +224,27 @@ Each accepted connection has two processes: the **server connection owner loop**
   `h2:unset_stream_handler/2` reverts that stream to the default. Without a
   default `stream_handler`, per-stream events on the server are buffered until
   `set_stream_handler/3,4` replays them in arrival order.
+- **Per-connection event loop (`connection_handler`):** supply
+  `connection_handler => fun((Conn, ConnInfo) -> any())` (supported in both
+  `h2:start_server/2,3` and `h2:serve_socket/2`; `handler` is not required when
+  set) to run one custom event loop in the connection owner process instead of
+  dispatching per-request handlers. The connection owner keeps `trap_exit`
+  enabled, auto-wires `stream_handler => self()` unless `stream_handler` was
+  explicitly provided, activates `Conn`, and invokes the fun directly so
+  `{request, ...}`, per-stream events (`{data, ...}`, `{trailers, ...}`,
+  `{stream_reset, ...}`), connection events (`connected`, `{peer_settings, ...}`,
+  `{goaway, ...}`, `{closed, ...}`), and `{'EXIT', Conn, Reason}` arrive in
+  strict FIFO order without spawning a process or calling
+  `set_stream_handler/3,4` per request. `flow_control => manual` continues to
+  apply from byte 0, and per-stream `h2:set_stream_handler/3,4` still overrides
+  the default receiver for individual streams (for example, WebSocket RFC 8441
+  or WebTransport handoff).
+- **Bodyless-request fast path (`request_end_stream`):** set
+  `request_end_stream => true` (default `false`) to deliver server request
+  events as `{h2, Conn, {request, StreamId, Method, Path, Headers, EndStream}}`
+  and skip emitting or buffering the synthetic trailing
+  `{data, StreamId, <<>>, true}` when `EndStream =:= true`. Requests with
+  `EndStream =:= false` deliver normal DATA and trailer events as usual.
 - **Connection-wide manual flow control:** `flow_control => manual` applies
   manual receive flow control from the first byte of every accepted stream
   (overridable per stream via `set_stream_handler/4`).
@@ -503,7 +526,7 @@ init(Ref, _Transport, Opts) ->
     receive {'DOWN', MRef, process, Conn, _} -> ok end.
 ```
 
-`Opts` is the same map `h2:start_server/2` takes. `serve_socket/2` reads `handler`, `handler_mode`, and the connection options from it (`settings`, `enable_connect_protocol`, `connection_window_size`, `notify_peer_settings`, `max_body_size`, `goaway_timeout`, `flow_control`, `stream_handler`); the listener keys are ignored.
+`Opts` is the same map `h2:start_server/2` takes. `serve_socket/2` reads `handler`, `connection_handler`, `handler_mode`, and the connection options from it (`settings`, `enable_connect_protocol`, `connection_window_size`, `notify_peer_settings`, `max_body_size`, `goaway_timeout`, `flow_control`, `stream_handler`, `request_end_stream`); the listener keys are ignored.
 
 Wire it up:
 

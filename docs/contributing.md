@@ -84,7 +84,7 @@ Section names are the banner comments in `src/h2_connection.erl`.
 | If you want to change | Start in | Tests to run and extend |
 | --- | --- | --- |
 | Public calls, options, their types | `src/h2.erl` | `h2_compliance_SUITE` (api_parity group) |
-| Listening, accepting, serving a socket you accepted | `src/h2.erl`, `src/h2_listener.erl` | `h2_listener_*_tests`, `h2_serve_socket_tests` |
+| Listening, accepting, serving a socket you accepted | `src/h2.erl`, `src/h2_listener.erl` | `h2_listener_*_tests`, `h2_serve_socket_tests`, `h2_embedder_hooks_tests`, `h2_connection_handler_tests` |
 | Connection start, preface, SETTINGS exchange | `h2_connection`: the state sections, Settings Handling | `h2_settings_flood_tests`, `h2_peer_settings_notify_tests`, `h2_ext_settings_tests` |
 | How a client connection is tied to its owner (monitor, hand-off, owner exit) | `start_connection/3` in `src/h2.erl`; `init/1`, `swap_owner_monitor/2`, `handle_common/4` in `h2_connection` | `h2_client_owner_tests` |
 | Whether a header list is well formed (pseudo-headers, field syntax, Content-Length, trailers) | `src/h2_headers.erl` | in-module tests, `h2_compliance_SUITE`, `h2_interop_SUITE` |
