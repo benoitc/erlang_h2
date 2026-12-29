@@ -1026,8 +1026,11 @@ send_response(Conn, StreamId, Status, Headers, Opts) when is_map(Opts) ->
 %% connection, coalescing HEADERS with flow-control-ready DATA frames (and
 %% batching consecutive compatible responses), versus the two round-trips of
 %% send_response/4 followed by send_data/4. Falls back to the granular path
-%% transparently when the response cannot be coalesced (oversized headers/body,
-%% CONNECT tunnels).
+%% transparently for oversized header blocks (CONTINUATION) and CONNECT tunnels.
+%% Non-empty bodies exceeding the 1 MiB per-stream send buffer cap are rejected
+%% atomically with `{error, send_buffer_full}' before encoding or writing
+%% headers so the stream stays clean for chunked recovery via send_response/4 +
+%% send_data/4,5 (no-content responses drop the body and succeed).
 -spec respond(connection(), stream_id(), status(), headers(), binary()) ->
     ok | {error, term()}.
 respond(Conn, StreamId, Status, Headers, Body) ->

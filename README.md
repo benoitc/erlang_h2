@@ -141,8 +141,12 @@ For the common headers-plus-body response, `h2:respond/5` sends both in a single
 call, coalescing HEADERS with flow-control-ready DATA frames (and batching
 consecutive compatible responses when several arrive together), instead of the
 two round-trips of `send_response/4` + `send_data/4`. It falls back to the
-granular path automatically when the response cannot be coalesced (oversized
-headers or body, CONNECT tunnels):
+granular path automatically for oversized header blocks (CONTINUATION frames)
+and CONNECT tunnels. Non-empty bodies larger than 1 MiB are rejected atomically
+with `{error, send_buffer_full}` before encoding or writing any headers (no
+orphan `200` headers are sent and the stream remains open so the handler can
+stream chunks via `send_response/4` + `send_data/4,5`; no-content responses
+such as HEAD, 204, and 304 still drop the body and succeed):
 
 ```erlang
 Handler = fun(Conn, StreamId, <<"GET">>, <<"/">>, _Headers) ->

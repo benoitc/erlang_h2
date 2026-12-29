@@ -109,16 +109,26 @@ costs nothing on the request path.
 - **Stage before writing, commit only after `sock_send == ok`.** Both the
   outbound response batch (`out_batch_*`) and flow-control queue flush
   (`flush_send_queue/8` + `commit_flush_batch/6` + `apply_flush_commits/2`)
-  build wire iodata purely first and only close streams, settle parked
-  blocking `send_data/5` waiters, emit deferred trailers, or reply `ok` after
-  the transport write succeeds. Transport errors terminate the connection, fail
-  remaining affected callers and waiters once, and return `{error, Reason}`
-  rather than `need_fallback` to a following fallback-requiring `respond/5`.
+  build wire iodata purely first. After a coalesced DATA batch write succeeds,
+  `apply_flush_commits/2` runs in two phases: Phase 1 commits every successful
+  DATA transition, window update, stream closure, and drained blocking-waiter
+  `ok` reply; Phase 2 then emits deferred trailer `HEADERS` in commit order.
+  Transport errors terminate the connection, fail only remaining unsatisfied
+  callers and waiters once, and return `{error, Reason}` rather than
+  `need_fallback` to a following fallback-requiring `respond/5`.
 - **Committed buffered END_STREAM and trailers are immutable.** Once
   `pending_end_stream = true` or `pending_trailers =/= undefined` is set on a
   buffered stream, further `send_data` (blocking or non-blocking) and
   `send_trailers` calls return `{error, invalid_stream_state}` so a buffered
   response cannot be modified, un-terminated, or have its trailers replaced.
+- **Atomic handler-crash recovery (`handler_crash/2`).** On an unhandled server
+  handler exception, `run_handler/8` in `h2.erl` makes one atomic call into
+  `h2_connection`: sends `500` if no final response was sent yet (including
+  after 1xx only), preserves any already-committed complete response (including
+  buffered `pending_end_stream` or deferred trailers), resets an incomplete
+  response whose final headers were already sent with `RST_STREAM(INTERNAL_ERROR)`
+  via `send_rst_stream/3` (releasing its concurrency slot without counting
+  against MadeYouReset peer-abuse budgets), and ignores already-closed streams.
 - **Never bypass the `gen_statem` mailbox.** Outbound response batching
   accumulates consecutive compatible `{respond, ...}` calls in `#state.out_batch_*`
   and flushes before any other event via `{next_event, EventType, Event}` (or

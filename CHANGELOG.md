@@ -35,21 +35,32 @@ All notable changes to `h2` are documented here. This project follows [Semantic 
 ### Fixed
 
 - Outbound flush and response batches no longer close streams or report `ok` to
-  blocking `h2:send_data/5` callers before transport writes succeed. On a
-  transport write failure (including a failed `SETTINGS` ACK, a failed buffered
-  DATA flush after `SETTINGS` ACK, or a failed deferred trailer write), the
-  connection stops and settles remaining affected callers and parked waiters
-  once with `{error, Reason}` (a waiter whose DATA write already succeeded
-  before a subsequent deferred trailer write fails settles `ok` once without a
-  duplicate reply). A fallback-requiring `h2:respond/5` call queued behind a
-  failing response batch now receives `{error, Reason}` directly instead of
-  retrying against the stopping connection.
+  blocking `h2:send_data/5` callers before transport writes succeed. After a
+  coalesced DATA write succeeds, every drained stream's DATA transition,
+  closure, and blocking waiter `ok` reply is committed before any deferred
+  trailer write is attempted; on a transport write failure (including a failed
+  `SETTINGS` ACK, a failed buffered DATA flush after `SETTINGS` ACK, or a
+  failed deferred trailer write), the connection stops and settles only
+  remaining unsatisfied callers and parked waiters once with `{error, Reason}`.
+  A fallback-requiring `h2:respond/5` call queued behind a failing response
+  batch now receives `{error, Reason}` directly instead of retrying against the
+  stopping connection.
 - Committed buffered responses, pending `END_STREAM`, and deferred trailers can
   no longer be modified or overwritten while waiting for flow-control credit:
-  handler exceptions send the fallback `500` error body only when the `500`
-  headers were accepted, and subsequent blocking or non-blocking `send_data` or
-  `send_trailers` calls after a committed buffered `END_STREAM` or queued
-  trailers return `{error, invalid_stream_state}`.
+  handler crash recovery now runs atomically inside `h2_connection` (sending
+  `500` before final headers or after 1xx only, preserving already-committed
+  buffered `END_STREAM` or deferred trailers, and resetting incomplete
+  streaming/tunnel responses with `RST_STREAM(INTERNAL_ERROR)` to release the
+  stream slot without burning peer-abuse reset budgets), and subsequent
+  blocking or non-blocking `send_data` or `send_trailers` calls after a
+  committed buffered `END_STREAM` or queued trailers return
+  `{error, invalid_stream_state}`.
+- `h2:respond/5` now rejects non-empty bodies exceeding the 1 MiB per-stream
+  send buffer cap atomically with `{error, send_buffer_full}` before encoding
+  or writing headers, instead of emitting orphan `200` headers first; the
+  stream stays intact for chunked recovery via `h2:send_response/4` and
+  `h2:send_data/4,5` (no-content responses such as HEAD, 204, and 304 still
+  drop the body and succeed).
 - Closing, cancelling, or resetting a stream now clears deferred trailers and
   guards deferred DATA/trailer drains against closed streams (RFC 9113 §5.1,
   §6.4).
