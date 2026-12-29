@@ -141,8 +141,12 @@
     %%   manual -> window is only replenished by an explicit consume/3 call, so a
     %%             slow consumer applies backpressure instead of growing unbounded.
     flow_control = auto :: auto | manual,
-    %% Bytes received but not yet acknowledged via consume/3 (manual mode only).
+    %% Bytes of delivered application DATA not yet acknowledged via consume/3
+    %% (manual mode only). Discarded DATA padding (RFC 9113 §6.1) is tracked
+    %% separately in `unacked_padding' so padding never permanently consumes
+    %% stream receive credit.
     unacked = 0 :: non_neg_integer(),
+    unacked_padding = 0 :: non_neg_integer(),
     %% Blocking send_data/5 callers parked until the send buffer drains, each with
     %% an optional timeout timer ref. Replied `ok` on drain, `{error, timeout}` on
     %% timer fire. Empty for the default non-blocking send path.
@@ -2162,7 +2166,8 @@ handle_data_frame(StreamId, Data, EndStream, FlowControlled,
                             {Stream3, State1} = dispatch_data(StreamId, Stream2, Data, EndStream, State0a),
                             State2 = put_stream(StreamId, Stream3, State1),
 
-                            State3 = maybe_send_window_update(StreamId, FlowControlled, State2),
+                            PadBytes = FlowControlled - DataSize,
+                            State3 = maybe_send_window_update(StreamId, DataSize, PadBytes, State2),
 
                             case EndStream andalso Stream2#stream.state == closed of
                                 true ->
@@ -2281,18 +2286,43 @@ maybe_send_conn_window_update(_DataSize, #state{recv_conn_window_size = ConnWind
             State
     end.
 
-maybe_send_window_update(StreamId, DataSize, #state{local_initial_window_size = InitialWindow,
-                                                     streams = Streams} = State) ->
+maybe_send_window_update(StreamId, AppBytes, PadBytes,
+                         #state{local_initial_window_size = InitialWindow,
+                                streams = Streams} = State) ->
     Threshold = InitialWindow div 2,
     case maps:find(StreamId, Streams) of
-        %% Manual flow control (RFC 9113 §6.9): do NOT auto-replenish. Track the
-        %% bytes as unacked so consume/3 can replenish them on consumer progress.
-        %% This is what bounds a slow consumer's in-flight data to one window.
+        %% Manual flow control (RFC 9113 §6.1, §6.9): hold back receive credit
+        %% for delivered application bytes (`unacked') until consume/3, while
+        %% accounting for discarded DATA padding (`unacked_padding') internally
+        %% so padding never permanently reduces the stream window or deadlocks
+        %% padding-only frames.
+        {ok, #stream{flow_control = manual, state = SState,
+                     recv_window_size = StreamWindow,
+                     unacked = Unacked, unacked_padding = UnackedPad} = Stream}
+          when SState =:= open; SState =:= half_closed_local ->
+            NewUnacked = Unacked + AppBytes,
+            NewPad = UnackedPad + PadBytes,
+            case NewPad > 0 andalso (NewPad >= Threshold orelse StreamWindow =:= 0) of
+                true ->
+                    _ = send_frame(h2_frame:window_update(StreamId, NewPad), State),
+                    Stream1 = Stream#stream{recv_window_size = StreamWindow + NewPad,
+                                            unacked = NewUnacked,
+                                            unacked_padding = 0},
+                    State#state{streams = maps:put(StreamId, Stream1, Streams)};
+                false ->
+                    Stream1 = Stream#stream{unacked = NewUnacked,
+                                            unacked_padding = NewPad},
+                    State#state{streams = maps:put(StreamId, Stream1, Streams)}
+            end;
         {ok, #stream{flow_control = manual, unacked = Unacked} = Stream} ->
-            Stream1 = Stream#stream{unacked = Unacked + DataSize},
+            %% Remote side already ended (half_closed_remote/closed): no stream
+            %% WINDOW_UPDATE is needed; discard padding credit and keep unacked
+            %% app bytes so a trailing consume/3 remains a clean no-op.
+            Stream1 = Stream#stream{unacked = Unacked + AppBytes,
+                                    unacked_padding = 0},
             State#state{streams = maps:put(StreamId, Stream1, Streams)};
-        %% RFC 9113 §5.1: only replenish a stream whose remote side can still
-        %% send DATA (open or half_closed_local).
+        %% RFC 9113 §5.1: only replenish an auto stream whose remote side can
+        %% still send DATA (open or half_closed_local).
         {ok, #stream{state = SState, recv_window_size = StreamWindow} = Stream}
           when (SState =:= open orelse SState =:= half_closed_local),
                StreamWindow < Threshold ->
@@ -2306,31 +2336,36 @@ maybe_send_window_update(StreamId, DataSize, #state{local_initial_window_size = 
     end.
 
 %% Handle an explicit consume/3 call: replenish the stream receive window by up
-%% to the unacked byte count via WINDOW_UPDATE. No-op (but still `ok') for auto
-%% streams — auto windows are managed by maybe_send_window_update/3.
+%% to the unacked application byte count plus any internally discarded DATA
+%% padding credit via WINDOW_UPDATE. No-op (but still `ok') for auto streams —
+%% auto windows are managed by maybe_send_window_update/4.
 handle_consume(From, StreamId, ByteCount, #state{streams = Streams} = State) ->
     case maps:find(StreamId, Streams) of
         {ok, #stream{flow_control = manual, state = StreamState,
                      recv_window_size = StreamWindow,
-                     unacked = Unacked} = Stream}
+                     unacked = Unacked, unacked_padding = UnackedPad} = Stream}
           when StreamState =:= open; StreamState =:= half_closed_local ->
-            Ack = min(ByteCount, Unacked),
-            case Ack > 0 of
+            AppAck = min(ByteCount, Unacked),
+            TotalAck = AppAck + UnackedPad,
+            case TotalAck > 0 of
                 true ->
-                    _ = send_frame(h2_frame:window_update(StreamId, Ack), State),
-                    Stream1 = Stream#stream{recv_window_size = StreamWindow + Ack,
-                                            unacked = Unacked - Ack},
+                    _ = send_frame(h2_frame:window_update(StreamId, TotalAck), State),
+                    Stream1 = Stream#stream{recv_window_size = StreamWindow + TotalAck,
+                                            unacked = Unacked - AppAck,
+                                            unacked_padding = 0},
                     State1 = State#state{streams = maps:put(StreamId, Stream1, Streams)},
                     {keep_state, State1, [{reply, From, ok}]};
                 false ->
                     {keep_state, State, [{reply, From, ok}]}
             end;
-        {ok, #stream{flow_control = manual, unacked = Unacked} = Stream} when Unacked > 0 ->
+        {ok, #stream{flow_control = manual, unacked = Unacked,
+                     unacked_padding = UnackedPad} = Stream}
+          when Unacked > 0; UnackedPad > 0 ->
             %% Peer already sent END_STREAM (half_closed_remote or closed):
             %% no more DATA can arrive on this stream (RFC 9113 §5.1), so avoid
             %% emitting a dead stream-level WINDOW_UPDATE.
             Ack = min(ByteCount, Unacked),
-            Stream1 = Stream#stream{unacked = Unacked - Ack},
+            Stream1 = Stream#stream{unacked = Unacked - Ack, unacked_padding = 0},
             State1 = State#state{streams = maps:put(StreamId, Stream1, Streams)},
             {keep_state, State1, [{reply, From, ok}]};
         {ok, _} ->
@@ -3225,7 +3260,7 @@ handle_cancel_stream(From, StreamId, ErrorCode, #state{streams = Streams} = Stat
 handle_set_stream_handler(From, StreamId, Pid, Opts, #state{streams = Streams} = State) ->
     case maps:find(StreamId, Streams) of
         {ok, #stream{recv_buffer = Buf, flow_control = OldFlow,
-                     unacked = Unacked} = Stream} ->
+                     unacked = Unacked, unacked_padding = UnackedPad} = Stream} ->
             %% Default: the connection replays every previously-buffered event
             %% (response/data/trailers/informational/stream_reset) to the handler
             %% pid, in arrival order, so anything that raced ahead of registration
@@ -3237,19 +3272,21 @@ handle_set_stream_handler(From, StreamId, Pid, Opts, #state{streams = Streams} =
                 manual -> manual;
                 _      -> auto
             end,
-            NewUnacked = case FlowControl of
-                auto   -> 0;
-                manual -> Unacked
+            {NewUnacked, NewUnackedPad} = case FlowControl of
+                auto   -> {0, 0};
+                manual -> {Unacked, UnackedPad}
             end,
             Stream1 = Stream#stream{handler = Pid, recv_buffer = [],
                                     flow_control = FlowControl,
-                                    unacked = NewUnacked},
+                                    unacked = NewUnacked,
+                                    unacked_padding = NewUnackedPad},
             State1 = put_stream(StreamId, Stream1, State),
-            %% If transitioning manual -> auto while bytes were held unacked,
-            %% replenish the receive window so the stream cannot stall.
+            %% If transitioning manual -> auto while bytes (app data or padding)
+            %% were held unacked, replenish the receive window so the stream
+            %% cannot stall.
             State2 = case OldFlow =:= manual andalso FlowControl =:= auto
-                          andalso Unacked > 0 of
-                true  -> maybe_send_window_update(StreamId, 0, State1);
+                          andalso (Unacked > 0 orelse UnackedPad > 0) of
+                true  -> maybe_send_window_update(StreamId, 0, 0, State1);
                 false -> State1
             end,
             Ordered = lists:reverse(Buf),
