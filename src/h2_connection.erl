@@ -176,10 +176,10 @@
     %% RFC 8441: Extended CONNECT protocol token (e.g. <<"websocket">>).
     %% Set when the request carries a `:protocol` pseudo-header.
     protocol :: undefined | binary(),
-    %% True while this stream's id is queued in #state.send_queue so
-    %% flush_send_buffers drains only buffered streams in FIFO order without
+    %% Monotonic key while this stream is queued in #state.send_queue so
+    %% enqueue/dequeue/close maintain an exact bounded FIFO set without
     %% scanning the full streams map.
-    in_send_queue = false :: boolean(),
+    send_queue_key = undefined :: undefined | pos_integer(),
     %% RFC 9113 §5.1: how this stream reached `closed`. Determines whether
     %% later frames on it are a connection error (end_stream) or a stream
     %% error (rst). undefined while not closed.
@@ -246,12 +246,13 @@
     recv_conn_window_size :: integer(),  % Our receive window
     %% Size the receive window is refilled to (connection_window_size option).
     recv_conn_window_target = ?DEFAULT_INITIAL_WINDOW_SIZE :: pos_integer(),
-    %% FIFO queue of stream IDs that currently have buffered outbound DATA
-    %% (or pending END_STREAM) waiting on flow control. Avoids scanning the
-    %% entire `streams' map (including retained closed streams) on every
-    %% connection-level WINDOW_UPDATE and ensures round-robin fairness.
-    send_queue = queue:new() :: queue:queue(non_neg_integer()),
-    send_queue_len = 0 :: non_neg_integer(),
+    %% Bounded FIFO set of live stream IDs with pending outbound DATA (or
+    %% pending END_STREAM) waiting on flow control, ordered by monotonic
+    %% sequence key (#stream.send_queue_key). Supports O(log K) FIFO pop and
+    %% O(log K) arbitrary removal on stream drain/cancel/reset/close so
+    %% gb_trees:size(send_queue) =< active_stream_count at all times.
+    send_queue = gb_trees:empty() :: gb_trees:tree(pos_integer(), non_neg_integer()),
+    send_queue_seq = 0 :: non_neg_integer(),
 
     %% State tracking
     preface_received = false :: boolean(),
@@ -3495,11 +3496,12 @@ close_stream(StreamId, Reason, #state{streams = Streams} = State0) ->
             %% closed stream, so an infinity-blocked sender would hang for
             %% the connection's lifetime. Settle the waiters instead.
             settle_send_waiters(Stream, Reason),
+            {Stream0, State0a} = dequeue_send(Stream, State0),
             put_stream(StreamId,
-                       Stream#stream{state = closed, closed_reason = Reason,
-                                     send_buffer = <<>>, pending_end_stream = false,
-                                     in_send_queue = false, send_waiters = []},
-                       State0);
+                       Stream0#stream{state = closed, closed_reason = Reason,
+                                      send_buffer = <<>>, pending_end_stream = false,
+                                      send_waiters = []},
+                       State0a);
         error ->
             State0
     end,
@@ -3530,17 +3532,27 @@ verify_stream_counts(Pid) ->
     end.
 
 %% Store Stream (whose `#stream.state' has NOT changed) and enqueue StreamId
-%% into send_queue if not already queued. Keeps send_queue bounded to active
-%% streams with buffered outbound DATA, avoiding stream-count recomputation on
-%% state-preserving updates.
-enqueue_send(StreamId, #stream{in_send_queue = true} = Stream,
-             #state{streams = Streams} = State) ->
+%% into send_queue if not already queued. Keeps send_queue strictly bounded to
+%% live streams with pending outbound DATA/END_STREAM, with no duplicates.
+enqueue_send(StreamId, #stream{send_queue_key = Key} = Stream,
+             #state{streams = Streams} = State) when Key =/= undefined ->
     State#state{streams = maps:put(StreamId, Stream, Streams)};
 enqueue_send(StreamId, Stream,
-             #state{streams = Streams, send_queue = Q, send_queue_len = Len} = State) ->
-    State#state{streams = maps:put(StreamId, Stream#stream{in_send_queue = true}, Streams),
-                send_queue = queue:in(StreamId, Q),
-                send_queue_len = Len + 1}.
+             #state{streams = Streams, send_queue = Q, send_queue_seq = Seq} = State) ->
+    Seq1 = Seq + 1,
+    State#state{
+        streams = maps:put(StreamId, Stream#stream{send_queue_key = Seq1}, Streams),
+        send_queue = gb_trees:enter(Seq1, StreamId, Q),
+        send_queue_seq = Seq1
+    }.
+
+%% Remove Stream from send_queue if queued, clearing its send_queue_key.
+%% O(1) when not queued; O(log K) when queued.
+dequeue_send(#stream{send_queue_key = undefined} = Stream, State) ->
+    {Stream, State};
+dequeue_send(#stream{send_queue_key = Key} = Stream, #state{send_queue = Q} = State) ->
+    {Stream#stream{send_queue_key = undefined},
+     State#state{send_queue = gb_trees:delete_any(Key, Q)}}.
 
 %% Drain only streams with buffered outbound DATA in FIFO order, stopping
 %% immediately once conn_window_size hits 0 or every queued stream has been
@@ -3552,46 +3564,47 @@ enqueue_send(StreamId, Stream,
 %% blocking send_data/5 waiters failed on transport error).
 flush_send_buffers(#state{conn_window_size = W} = State) when W =< 0 ->
     {ok, State};
-flush_send_buffers(#state{send_queue_len = 0} = State) ->
-    {ok, State};
-flush_send_buffers(#state{send_queue_len = Len, conn_window_size = ConnWindow,
-                          send_queue = Q} = State) ->
-    flush_send_queue(Len, 0, [], [], ConnWindow, Q, Len, State).
+flush_send_buffers(#state{send_queue = Q, conn_window_size = ConnWindow,
+                          send_queue_seq = Seq} = State) ->
+    case gb_trees:is_empty(Q) of
+        true  -> {ok, State};
+        false -> flush_send_queue(gb_trees:size(Q), 0, [], [], ConnWindow, Q, Seq, State)
+    end.
 
-flush_send_queue(0, _Bytes, IoAcc, Commits, ConnWindow, Q, QLen, OrigState) ->
-    commit_flush_batch(IoAcc, Commits, ConnWindow, Q, QLen, OrigState);
-flush_send_queue(_N, _Bytes, IoAcc, Commits, ConnWindow, Q, QLen, OrigState)
+flush_send_queue(0, _Bytes, IoAcc, Commits, ConnWindow, Q, Seq, OrigState) ->
+    commit_flush_batch(IoAcc, Commits, ConnWindow, Q, Seq, OrigState);
+flush_send_queue(_N, _Bytes, IoAcc, Commits, ConnWindow, Q, Seq, OrigState)
   when ConnWindow =< 0 ->
-    commit_flush_batch(IoAcc, Commits, ConnWindow, Q, QLen, OrigState);
-flush_send_queue(N, Bytes, IoAcc, Commits, ConnWindow, Q, QLen, OrigState)
+    commit_flush_batch(IoAcc, Commits, ConnWindow, Q, Seq, OrigState);
+flush_send_queue(N, Bytes, IoAcc, Commits, ConnWindow, Q, Seq, OrigState)
   when Bytes >= ?MAX_COALESCED_BODY_BYTES ->
-    case commit_flush_batch(IoAcc, Commits, ConnWindow, Q, QLen, OrigState) of
-        {ok, #state{conn_window_size = W1, send_queue = Q1, send_queue_len = L1} = State1} ->
-            flush_send_queue(N, 0, [], [], W1, Q1, L1, State1);
+    case commit_flush_batch(IoAcc, Commits, ConnWindow, Q, Seq, OrigState) of
+        {ok, #state{conn_window_size = W1, send_queue = Q1, send_queue_seq = Seq1} = State1} ->
+            flush_send_queue(N, 0, [], [], W1, Q1, Seq1, State1);
         {error, _Reason, _State1} = Err ->
             Err
     end;
-flush_send_queue(N, Bytes, IoAcc, Commits, ConnWindow, Q, QLen,
+flush_send_queue(N, Bytes, IoAcc, Commits, ConnWindow, Q, Seq,
                  #state{streams = Streams,
                         peer_max_frame_size = MaxFrameSize} = OrigState) ->
-    case queue:out(Q) of
-        {empty, _} ->
-            commit_flush_batch(IoAcc, Commits, ConnWindow, Q, 0, OrigState);
-        {{value, StreamId}, Q1} ->
-            QLen1 = max(0, QLen - 1),
+    case gb_trees:is_empty(Q) of
+        true ->
+            commit_flush_batch(IoAcc, Commits, ConnWindow, Q, Seq, OrigState);
+        false ->
+            {_OldKey, StreamId, Q1} = gb_trees:take_smallest(Q),
             case maps:find(StreamId, Streams) of
                 {ok, #stream{send_buffer = <<>>, pending_end_stream = true,
-                             state = SState} = _Stream}
+                             state = SState}}
                   when SState =:= open; SState =:= half_closed_remote ->
                     Io = h2_frame:encode_iodata(h2_frame:data(StreamId, <<>>, true)),
                     Commit = {empty_end, StreamId},
                     flush_send_queue(N - 1, Bytes + 9, [Io | IoAcc],
-                                     [Commit | Commits], ConnWindow, Q1, QLen1, OrigState);
+                                     [Commit | Commits], ConnWindow, Q1, Seq, OrigState);
                 {ok, #stream{send_buffer = <<>>, state = SState}}
                   when SState =:= open; SState =:= half_closed_remote ->
                     Commit = {drained_empty, StreamId},
                     flush_send_queue(N - 1, Bytes, IoAcc,
-                                     [Commit | Commits], ConnWindow, Q1, QLen1, OrigState);
+                                     [Commit | Commits], ConnWindow, Q1, Seq, OrigState);
                 {ok, #stream{send_buffer = Buffer, window_size = StreamWindow,
                              pending_end_stream = PendingEnd,
                              state = StreamState}}
@@ -3602,9 +3615,11 @@ flush_send_queue(N, Bytes, IoAcc, Commits, ConnWindow, Q, QLen,
                     case ToSend =< 0 of
                         true ->
                             %% Blocked on stream window: keep queued for its WINDOW_UPDATE.
-                            flush_send_queue(N - 1, Bytes, IoAcc, Commits,
-                                             ConnWindow, queue:in(StreamId, Q1),
-                                             QLen1 + 1, OrigState);
+                            Seq1 = Seq + 1,
+                            Q2 = gb_trees:enter(Seq1, StreamId, Q1),
+                            Commit = {requeue, StreamId, Seq1},
+                            flush_send_queue(N - 1, Bytes, IoAcc, [Commit | Commits],
+                                             ConnWindow, Q2, Seq1, OrigState);
                         false ->
                             <<SendData:ToSend/binary, Remaining/binary>> = Buffer,
                             IsEnd = PendingEnd andalso Remaining == <<>>,
@@ -3620,29 +3635,32 @@ flush_send_queue(N, Bytes, IoAcc, Commits, ConnWindow, Q, QLen,
                                         andalso NewConnWindow > 0
                                         andalso NewStreamWindow > 0
                                         andalso NewStreamState =/= closed,
-                            {Q2, QLen2, KeepQueued} = case StillPending
-                                                           andalso NewStreamState =/= closed of
-                                true  -> {queue:in(StreamId, Q1), QLen1 + 1, true};
-                                false -> {Q1, QLen1, false}
+                            {Q2, Seq2, NewKey} = case StillPending
+                                                      andalso NewStreamState =/= closed of
+                                true ->
+                                    S1 = Seq + 1,
+                                    {gb_trees:enter(S1, StreamId, Q1), S1, S1};
+                                false ->
+                                    {Q1, Seq, undefined}
                             end,
                             Commit = {chunk, StreamId, ToSend, Remaining, IsEnd,
-                                      KeepQueued, NeedsCast},
+                                      NewKey, NeedsCast},
                             flush_send_queue(N - 1, Bytes + ToSend, [Io | IoAcc],
                                              [Commit | Commits], NewConnWindow,
-                                             Q2, QLen2, OrigState)
+                                             Q2, Seq2, OrigState)
                     end;
                 _ ->
                     flush_send_queue(N - 1, Bytes, IoAcc, Commits,
-                                     ConnWindow, Q1, QLen1, OrigState)
+                                     ConnWindow, Q1, Seq, OrigState)
             end
     end.
 
-commit_flush_batch([], Commits, ConnWindow, Q, QLen, OrigState) ->
+commit_flush_batch([], Commits, ConnWindow, Q, Seq, OrigState) ->
     State0 = OrigState#state{conn_window_size = ConnWindow,
                              send_queue = Q,
-                             send_queue_len = QLen},
+                             send_queue_seq = Seq},
     apply_flush_commits(lists:reverse(Commits), State0);
-commit_flush_batch(IoAcc, Commits, ConnWindow, Q, QLen, OrigState) ->
+commit_flush_batch(IoAcc, Commits, ConnWindow, Q, Seq, OrigState) ->
     BatchIo = case IoAcc of
         [Single] -> Single;
         _        -> lists:reverse(IoAcc)
@@ -3657,7 +3675,7 @@ commit_flush_batch(IoAcc, Commits, ConnWindow, Q, QLen, OrigState) ->
         ok ->
             State0 = OrigState#state{conn_window_size = ConnWindow,
                                      send_queue = Q,
-                                     send_queue_len = QLen},
+                                     send_queue_seq = Seq},
             apply_flush_commits(lists:reverse(Commits), State0)
     end.
 
@@ -3671,13 +3689,22 @@ apply_flush_commits([Entry | Rest], State) ->
             {error, Reason, fail_all_send_waiters(Reason, State1)}
     end.
 
+apply_flush_commit({requeue, StreamId, NewKey}, #state{streams = Streams} = State) ->
+    case maps:find(StreamId, Streams) of
+        {ok, Stream} ->
+            {ok, State#state{
+                streams = maps:put(StreamId, Stream#stream{send_queue_key = NewKey}, Streams)
+            }};
+        error ->
+            {ok, State}
+    end;
 apply_flush_commit({empty_end, StreamId}, #state{streams = Streams} = State) ->
     case maps:find(StreamId, Streams) of
         {ok, #stream{state = SState} = Stream} ->
             NewStreamState = after_local_end(SState),
             Stream1 = Stream#stream{
                 pending_end_stream = false,
-                in_send_queue = false,
+                send_queue_key = undefined,
                 state = NewStreamState
             },
             State1 = put_stream(StreamId, Stream1, State),
@@ -3695,14 +3722,14 @@ apply_flush_commit({drained_empty, StreamId}, #state{streams = Streams} = State)
     case maps:find(StreamId, Streams) of
         {ok, Stream} ->
             State1 = State#state{
-                streams = maps:put(StreamId, Stream#stream{in_send_queue = false}, Streams)
+                streams = maps:put(StreamId, Stream#stream{send_queue_key = undefined}, Streams)
             },
             State2 = release_send_waiters_if_drained(StreamId, State1),
             maybe_flush_pending_trailers(StreamId, State2);
         error ->
             {ok, State}
     end;
-apply_flush_commit({chunk, StreamId, ToSend, Remaining, IsEnd, KeepQueued, NeedsCast},
+apply_flush_commit({chunk, StreamId, ToSend, Remaining, IsEnd, NewKey, NeedsCast},
                    #state{streams = Streams} = State) ->
     case maps:find(StreamId, Streams) of
         {ok, #stream{state = StreamState, window_size = StreamWindow,
@@ -3716,7 +3743,7 @@ apply_flush_commit({chunk, StreamId, ToSend, Remaining, IsEnd, KeepQueued, Needs
                 send_buffer = Remaining,
                 window_size = StreamWindow - ToSend,
                 pending_end_stream = PendingEnd andalso StillPending,
-                in_send_queue = KeepQueued,
+                send_queue_key = NewKey,
                 state = NewStreamState
             },
             State1 = case NewStreamState =/= StreamState of
@@ -3771,8 +3798,15 @@ flush_stream_one_chunk(StreamId, #state{streams = Streams,
                     Err
             end;
         {ok, #stream{send_buffer = <<>>, send_waiters = Waiters,
-                     pending_trailers = Trailers}} ->
-            {ok, State, Waiters =/= [] orelse Trailers =/= undefined};
+                     pending_trailers = Trailers,
+                     send_queue_key = Key} = Stream} ->
+            State1 = case Key of
+                undefined -> State;
+                _ ->
+                    {Stream1, State0} = dequeue_send(Stream, State),
+                    State0#state{streams = maps:put(StreamId, Stream1, Streams)}
+            end,
+            {ok, State1, Waiters =/= [] orelse Trailers =/= undefined};
         {ok, #stream{send_buffer = Buffer, window_size = StreamWindow,
                      pending_end_stream = PendingEnd, state = StreamState,
                      send_waiters = Waiters,
@@ -3809,10 +3843,12 @@ flush_stream_one_chunk(StreamId, #state{streams = Streams,
                             State0 = case StillPending andalso NewStreamState =/= closed of
                                 true ->
                                     enqueue_send(StreamId, Stream1, State);
-                                false when NewStreamState =/= StreamState ->
-                                    put_stream(StreamId, Stream1, State);
                                 false ->
-                                    State#state{streams = maps:put(StreamId, Stream1, Streams)}
+                                    {Stream2, StateA} = dequeue_send(Stream1, State),
+                                    case NewStreamState =/= StreamState of
+                                        true  -> put_stream(StreamId, Stream2, StateA);
+                                        false -> StateA#state{streams = maps:put(StreamId, Stream2, Streams)}
+                                    end
                             end,
                             State1 = State0#state{conn_window_size = NewConnWindow},
                             State2 = case NewStreamState =:= closed
@@ -3849,9 +3885,10 @@ emit_end_stream_data(StreamId, #stream{state = StreamState} = Stream, State) ->
             {error, Reason, State};
         ok ->
             NewStreamState = after_local_end(StreamState),
-            Stream1 = Stream#stream{pending_end_stream = false,
-                                    state = NewStreamState},
-            State1 = put_stream(StreamId, Stream1, State),
+            {Stream0, State0} = dequeue_send(Stream, State),
+            Stream1 = Stream0#stream{pending_end_stream = false,
+                                     state = NewStreamState},
+            State1 = put_stream(StreamId, Stream1, State0),
             State2 = case NewStreamState =:= closed
                          andalso StreamState =:= half_closed_remote of
                 true  -> close_stream(StreamId, end_stream, State1);
@@ -4152,4 +4189,64 @@ deferred_trailer_write_failure_propagates_test() ->
     %% The parked waiter on stream 3 must have received `{error, closed}'.
     ?assertEqual({error, closed},
                  receive {WaiterTag, R} -> R after 1000 -> error(waiter_not_failed) end).
+
+%% Invariant check for the bounded FIFO send_queue: every queued entry maps to
+%% a distinct live stream with matching send_queue_key, and vice versa.
+assert_send_queue_invariant(#state{send_queue = Q, streams = Streams,
+                                   active_stream_count = AC}) ->
+    Entries = gb_trees:to_list(Q),
+    Ids = [Id || {_K, Id} <- Entries],
+    ?assert(gb_trees:size(Q) =< AC),
+    ?assertEqual(length(Ids), length(lists:usort(Ids))),
+    lists:foreach(fun({K, Id}) ->
+        #stream{state = S, send_queue_key = Key} = maps:get(Id, Streams),
+        ?assert(S =:= open orelse S =:= half_closed_remote),
+        ?assertEqual(K, Key)
+    end, Entries),
+    maps:foreach(fun(Id, #stream{send_queue_key = Key}) ->
+        case Key of
+            undefined -> ok;
+            K -> ?assertEqual({value, Id}, gb_trees:lookup(K, Q))
+        end
+    end, Streams).
+
+send_queue_primitives_invariant_test() ->
+    S0 = #state{
+        mode = server,
+        socket = undefined,
+        transport = gen_tcp,
+        owner = self(),
+        local_settings = h2_settings:default(),
+        peer_settings = h2_settings:default(),
+        encode_context = h2_hpack:new_context(),
+        decode_context = h2_hpack:new_context(),
+        streams = #{},
+        conn_window_size = 0,
+        recv_conn_window_size = 65535
+    },
+    Mk = fun(Id) -> #stream{id = Id, state = open, window_size = 65535,
+                            recv_window_size = 65535, send_buffer = <<"x">>} end,
+    S1 = put_stream(1, Mk(1), S0),
+    S2 = put_stream(3, Mk(3), S1),
+    S3 = put_stream(5, Mk(5), S2),
+    %% Enqueue 1, 3, 5, plus duplicate enqueue of 3 (must keep FIFO order & no dup).
+    Q1 = enqueue_send(1, maps:get(1, S3#state.streams), S3),
+    Q2 = enqueue_send(3, maps:get(3, Q1#state.streams), Q1),
+    Q3 = enqueue_send(5, maps:get(5, Q2#state.streams), Q2),
+    Q4 = enqueue_send(3, (maps:get(3, Q3#state.streams))#stream{send_buffer = <<"xy">>}, Q3),
+    assert_send_queue_invariant(Q4),
+    ?assertEqual([1, 3, 5], gb_trees:values(Q4#state.send_queue)),
+    %% Closing stream 3 immediately removes it from send_queue.
+    Q5 = close_stream(3, rst, Q4),
+    assert_send_queue_invariant(Q5),
+    ?assertEqual([1, 5], gb_trees:values(Q5#state.send_queue)),
+    %% Explicit dequeue of stream 1 leaves only [5].
+    {S1d, Q6a} = dequeue_send(maps:get(1, Q5#state.streams), Q5),
+    Q6 = Q6a#state{streams = maps:put(1, S1d, Q6a#state.streams)},
+    assert_send_queue_invariant(Q6),
+    ?assertEqual([5], gb_trees:values(Q6#state.send_queue)),
+    %% Closing stream 5 empties send_queue completely.
+    Q7 = close_stream(5, end_stream, Q6),
+    assert_send_queue_invariant(Q7),
+    ?assertEqual([], gb_trees:values(Q7#state.send_queue)).
 -endif.
