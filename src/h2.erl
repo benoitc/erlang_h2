@@ -102,9 +102,9 @@
 
 %% Common API
 -export([send_data/3, send_data/4, send_data/5]).
--export([consume/3]).
+-export([consume/3, consume_async/3]).
 -export([send_trailers/3]).
--export([cancel/2, cancel/3]).
+-export([cancel/2, cancel/3, cancel_async/2, cancel_async/3]).
 -export([cancel_stream/2, cancel_stream/3]).
 -deprecated([{cancel_stream, 2, "use h2:cancel/2 instead"},
              {cancel_stream, 3, "use h2:cancel/3 instead"}]).
@@ -1135,6 +1135,15 @@ send_data(Conn, StreamId, Data, EndStream, Opts) ->
 consume(Conn, StreamId, ByteCount) ->
     h2_connection:consume(Conn, StreamId, ByteCount).
 
+%% @doc Fire-and-forget variant of {@link consume/3}.
+%% Sends an asynchronous cast to the connection process without waiting for a
+%% reply or socket write, coalescing consecutive WINDOW_UPDATE frames in the
+%% connection's outbound batch. Silently ignores auto-mode, closed, or unknown
+%% streams (and dead connections).
+-spec consume_async(connection(), stream_id(), non_neg_integer()) -> ok.
+consume_async(Conn, StreamId, ByteCount) ->
+    h2_connection:consume_async(Conn, StreamId, ByteCount).
+
 %% @doc Send trailers on a stream.
 -spec send_trailers(connection(), stream_id(), headers()) -> ok | {error, term()}.
 send_trailers(Conn, StreamId, Trailers) ->
@@ -1149,6 +1158,22 @@ cancel(Conn, StreamId) ->
 -spec cancel(connection(), stream_id(), error_code()) -> ok | {error, term()}.
 cancel(Conn, StreamId, ErrorCode) ->
     h2_connection:cancel_stream(Conn, StreamId, ErrorCode).
+
+%% @doc Fire-and-forget variant of {@link cancel/2}.
+%% Sends an asynchronous cast to reset the stream with error code `cancel'
+%% without waiting for a reply or socket write. Silently ignores closed or
+%% unknown streams (and dead connections).
+-spec cancel_async(connection(), stream_id()) -> ok.
+cancel_async(Conn, StreamId) ->
+    h2_connection:cancel_stream_async(Conn, StreamId).
+
+%% @doc Fire-and-forget variant of {@link cancel/3}.
+%% Sends an asynchronous cast to reset the stream with `ErrorCode' without
+%% waiting for a reply or socket write. Silently ignores closed or unknown
+%% streams (and dead connections).
+-spec cancel_async(connection(), stream_id(), error_code()) -> ok.
+cancel_async(Conn, StreamId, ErrorCode) ->
+    h2_connection:cancel_stream_async(Conn, StreamId, ErrorCode).
 
 %% @deprecated Use {@link cancel/2} instead.
 -spec cancel_stream(connection(), stream_id()) -> ok | {error, term()}.

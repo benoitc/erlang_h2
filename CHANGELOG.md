@@ -2,6 +2,16 @@
 
 All notable changes to `h2` are documented here. This project follows [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Added
+
+- Fire-and-forget asynchronous variants for manual receive-window replenishment
+  and stream cancellation let high-throughput streaming consumers and
+  connection routers issue window updates and resets without waiting for a
+  round-trip reply or socket write, while coalescing consecutive window updates
+  into fewer writes.
+
 ## [0.22.0] - 2026-12-29
 
 ### Added

@@ -62,8 +62,10 @@ h2:wait_connected/1,2
 h2:request/2,3,4,5
 h2:send_data/3,4,5      %% /5 takes #{block => Timeout} for blocking backpressure
 h2:consume/3            %% replenish receive window in manual flow-control mode
+h2:consume_async/3      %% fire-and-forget cast variant of consume/3 (coalesced)
 h2:send_trailers/3
 h2:cancel/2,3
+h2:cancel_async/2,3     %% fire-and-forget cast variant of cancel/2,3
 h2:set_stream_handler/3,4
 h2:unset_stream_handler/2
 h2:goaway/1,2         %% /2 takes an error code or #{error, timeout}
@@ -132,9 +134,9 @@ The library satisfies the gRPC bidi contract over a single stream: both peers se
 
 - One stream, two directions: after `h2:request(Conn, Headers, #{handler => self(), end_stream => false})`, call `h2:send_data(Conn, Sid, Msg, false)` repeatedly and `h2:send_data(Conn, Sid, <<>>, true)` to half-close the send side; the receive side stays open for response DATA and trailers. The server mirrors this with `h2:send_response/4`, `h2:send_data/4` and `h2:send_trailers/3`.
 - Ownership: a call process registers its handler per stream; `h2:controlling_process/2` is not required per call, and an exiting call process does not take down the connection or sibling streams.
-- Receive backpressure: `#{flow_control => manual}` (per stream or connection-wide on a server) plus `h2:consume/3` gate WINDOW_UPDATE on consumer progress, bounding in-flight application data to one window when streaming from an untrusted peer while accounting for discarded DATA padding internally.
+- Receive backpressure: `#{flow_control => manual}` (per stream or connection-wide on a server) plus `h2:consume/3` (or the fire-and-forget `h2:consume_async/3` cast) gate WINDOW_UPDATE on consumer progress, bounding in-flight application data to one window when streaming from an untrusted peer while accounting for discarded DATA padding internally.
 - Send backpressure: `h2:send_data/5` with `#{block => Timeout}` blocks until the buffered bytes are written to the transport (`ok` only after the write succeeds), the deadline elapses (`{error, timeout}`), or the stream/connection fails (`{error, Reason}`); the default path returns `{error, send_buffer_full}` past the 1 MiB per-stream buffer cap.
-- Cancel/teardown: `h2:cancel/2,3` emits RST_STREAM and the peer's handler receives `{stream_reset, Sid, Code}`; `goaway` and `closed` reach the handler too. Deadline/cancel map to RST_STREAM `CANCEL`; `grpc-status` rides in trailers.
+- Cancel/teardown: `h2:cancel/2,3` (or the fire-and-forget `h2:cancel_async/2,3` cast) emits RST_STREAM and the peer's handler receives `{stream_reset, Sid, Code}`; `goaway` and `closed` reach the handler too. Deadline/cancel map to RST_STREAM `CANCEL`; `grpc-status` rides in trailers.
 
 ## Intentionally out of scope
 
