@@ -70,7 +70,7 @@ written out in several places and the copies drifted apart.
 | `bump_flood_counter/2` | count a frame the peer can send cheaply | the per-second cap for that frame type |
 | `check_outbound/3` | check a header block before you send it (request, response or trailers) | it is validated first, then held to the peer's header list limit, and nothing is encoded if it is refused |
 | `send_failed/3`, `fail_all_send_waiters/2` | end a call or flush whose socket write failed | every affected caller and parked blocking `send_data/5` waiter gets `{error, Reason}` once (timers cancelled), never `ok`, and the connection stops |
-| `flush_out_batch/1`, `flush_out_batch_before_event/3` | flush staged `respond/5` responses | strict FIFO `gen_statem` event and HPACK ordering (no selective `receive`), bounded by 64 responses and 64 KiB exact wire bytes (oversized single responses flush immediately on their own), closing streams and replying `ok` only after `sock_send` succeeds |
+| `flush_out_batch/1`, `flush_out_batch_before_event/3` | flush staged `respond/5` responses and `consume_async/3` `WINDOW_UPDATE` frames | strict FIFO `gen_statem` event and HPACK ordering (no selective `receive`), bounded by 64 items and 64 KiB exact wire bytes (oversized single responses flush immediately on their own), closing streams and replying `ok` only after `sock_send` succeeds |
 | `after_local_end/1`, `close_if_ended/3` | move a stream on after you sent END_STREAM | the same transition on every send path, and the stream is closed once both sides have ended |
 | `open_client_stream/6` | send the HEADERS of a new request | the stream is stored and its id taken only if the write succeeded |
 | `notify_owner/2`, `notify_all_handlers/2` | send a connection event | owner, connection-wide `default_stream_handler`, and per-stream handlers are notified without duplicates |
@@ -137,12 +137,16 @@ costs nothing on the request path.
   (closing the stream and releasing its concurrency slot on success without
   counting against MadeYouReset peer-abuse budgets, or stopping through
   `send_failed/3` on transport error), and ignores already-closed streams.
-- **Never bypass the `gen_statem` mailbox.** Outbound response batching
-  accumulates consecutive compatible `{respond, ...}` calls in `#state.out_batch_*`
-  and flushes before any other event via `{next_event, EventType, Event}` (or
-  on a mailbox-tail `flush_out_batch` message). Do not add a selective
-  `receive` inside a callback: it would overtake interim responses,
-  cancellations, `SETTINGS`, `RST_STREAM`, or `GOAWAY` frames.
+- **Never bypass the `gen_statem` mailbox.** Outbound frame batching
+  accumulates consecutive compatible `{respond, ...}` calls and
+  `{consume_async, ...}` `WINDOW_UPDATE` frames in `#state.out_batch_*` and
+  flushes before any other event via `{next_event, EventType, Event}` (or on a
+  mailbox-tail `flush_out_batch` message). Do not add a selective `receive`
+  inside a callback: it would overtake interim responses, cancellations,
+  `SETTINGS`, `RST_STREAM`, or `GOAWAY` frames. When `stage_complete_respond/7`
+  stages a stream that is closing (`half_closed_remote`), it clears `unacked`
+  and `unacked_padding` so a trailing `consume_async` in the same batch never
+  emits a dead `WINDOW_UPDATE`.
 - **Bounded `send_queue` invariant.** `send_queue` is a `gb_trees` keyed by a
   monotonic sequence number and mirrored by `#stream.send_queue_key`. Every
   drain-to-empty or `close_stream/3` must call `dequeue_send/2`, keeping
@@ -150,11 +154,11 @@ costs nothing on the request path.
   stream IDs.
 - **Manual receive flow control and padding.** In `manual` mode, `#stream.unacked`
   counts only delivered application bytes while `#stream.unacked_padding`
-  tracks discarded DATA padding (RFC 9113 §6.1, §6.9). `handle_consume/4`
-  piggybacks `unacked_padding`, and `maybe_send_window_update/4` replenishes
-  only `unacked_padding` if padding alone reaches threshold or empties the
-  stream window; both are cleared cleanly on `manual -> auto` handoff and on
-  remote `END_STREAM`.
+  tracks discarded DATA padding (RFC 9113 §6.1, §6.9). `handle_consume/4` and
+  `handle_consume_async/3` piggyback `unacked_padding`, and
+  `maybe_send_window_update/4` replenishes only `unacked_padding` if padding
+  alone reaches threshold or empties the stream window; both are cleared cleanly
+  on `manual -> auto` handoff and on remote `END_STREAM`.
 - **Check `set_active/2` in `closing`.** After sending a connection-error
   `GOAWAY` (RFC 9113 §5.4.1, §6.8), `closing` half-closes the write side and
   re-arms `{active, once}` so unread data drains and the peer sees `GOAWAY`

@@ -178,7 +178,10 @@ HTTP/2 has a window per stream and one per connection, in each direction.
   soon as a window falls below half, so a peer can always send. With
   `flow_control => manual` (per stream, or connection-wide on a server from
   byte 0) the stream window is refilled only when your code calls
-  `h2:consume/3`, which is how a slow consumer pushes back on the peer.
+  `h2:consume/3` or the fire-and-forget `h2:consume_async/3` cast, which is how
+  a slow consumer pushes back on the peer. `h2:consume_async/3` stages emitted
+  `WINDOW_UPDATE` frames into the outbound frame batch so consecutive
+  replenishments coalesce into a single write without blocking the caller.
   Discarded DATA frame padding (RFC 9113 §6.1, §6.9) is tracked separately from
   unconsumed application bytes so padding cannot permanently leak stream
   receive credit or deadlock padding-only streams, while unconsumed application
@@ -194,13 +197,13 @@ HTTP/2 has a window per stream and one per connection, in each direction.
   `WINDOW_UPDATE` drains that stream directly. `h2:send_data/5` with
   `#{block => Timeout}` parks the caller until its buffered bytes are written
   to the transport (`ok` only after the write succeeds), the timeout fires, or
-  the stream/connection fails. Consecutive compatible `h2:respond/5` calls
-  accumulate in a strict-FIFO outbound batch (capped at 64 responses and
-  64 KiB wire bytes counting every frame header) and flush before any
-  non-`respond` event or on a mailbox-tail flush message, preserving state-machine
-  and HPACK ordering without delaying single-stream responses. Transport write
-  failures stop the connection and fail all affected callers and parked waiters
-  consistently.
+  the stream/connection fails. Consecutive compatible `h2:respond/5` calls and
+  `h2:consume_async/3` `WINDOW_UPDATE` frames accumulate in a strict-FIFO
+  outbound batch (capped at 64 items and 64 KiB wire bytes counting every frame
+  header) and flush before any other event or on a mailbox-tail flush message,
+  preserving state-machine and HPACK ordering without delaying single-stream
+  responses. Transport write failures stop the connection and fail all affected
+  callers and parked waiters consistently.
 
 A CONNECT stream becomes a **tunnel** only when its 2xx response is sent or
 received. From then on DATA is opaque bytes, body-length rules do not apply,

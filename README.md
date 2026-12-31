@@ -16,7 +16,7 @@ Add to `rebar.config`:
 
 ```erlang
 {deps, [
-    {h2, "0.22.0", {git, "https://github.com/benoitc/erlang_h2.git", {tag, "0.22.0"}}}
+    {h2, "0.23.0", {git, "https://github.com/benoitc/erlang_h2.git", {tag, "0.23.0"}}}
 ]}.
 ```
 
@@ -444,7 +444,7 @@ end.
 
 `h2:set_stream_handler/3,4` works after the stream exists too: when no connection-wide `stream_handler` is set (or on a client stream created with `defer => true`), events that arrived before registration are buffered and replayed to the handler in arrival order, never dropped to the owner. When a server configures a connection-wide `stream_handler => Pid`, events arriving before a per-stream `set_stream_handler/3,4` override are already delivered directly to that default `stream_handler` rather than buffered or replayed.
 
-**Receive backpressure.** By default (`auto`) the stream receive window is replenished on dispatch, so a slow handler's mailbox can grow unbounded. Pass `#{flow_control => manual}` (at request time, in `set_stream_handler/4`, or connection-wide on a server) and call `h2:consume/3` after processing, so `WINDOW_UPDATE` tracks consumer progress:
+**Receive backpressure.** By default (`auto`) the stream receive window is replenished on dispatch, so a slow handler's mailbox can grow unbounded. Pass `#{flow_control => manual}` (at request time, in `set_stream_handler/4`, or connection-wide on a server) and call `h2:consume/3` (or the fire-and-forget `h2:consume_async/3` cast, which returns immediately and coalesces consecutive window updates) after processing, so `WINDOW_UPDATE` tracks consumer progress:
 
 ```erlang
 {ok, Sid} = h2:request(Conn, Headers, #{handler => self(), flow_control => manual}),
@@ -472,7 +472,7 @@ case h2:send_data(Conn, Sid, Msg, false, #{block => 5000}) of
 end.
 ```
 
-**Cancel and teardown.** `h2:cancel/2,3` sends `RST_STREAM`; the peer's stream handler receives `{stream_reset, Sid, Code}` (deadline/cancel map to `CANCEL`). A stream handler is also told about connection-wide `{goaway, ...}` and `{closed, Reason}`, so a call process learns of disconnect and can clean up without owning the connection.
+**Cancel and teardown.** `h2:cancel/2,3` (or the fire-and-forget `h2:cancel_async/2,3` cast) sends `RST_STREAM`; the peer's stream handler receives `{stream_reset, Sid, Code}` (deadline/cancel map to `CANCEL`). A stream handler is also told about connection-wide `{goaway, ...}` and `{closed, Reason}`, so a call process learns of disconnect and can clean up without owning the connection.
 
 The message framing (the 5-byte length prefix and protobuf) is the application's concern; h2 carries the HTTP/2 stream, flow control, and trailers. See `test/h2_grpc_tests.erl` for a full loopback example and `test/h2_grpc_interop_SUITE.erl` / `test/h2_grpc_client_interop_SUITE.erl` for interop against real gRPC peers.
 
