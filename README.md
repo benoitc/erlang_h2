@@ -16,7 +16,7 @@ Add to `rebar.config`:
 
 ```erlang
 {deps, [
-    {h2, "0.23.0", {git, "https://github.com/benoitc/erlang_h2.git", {tag, "0.23.0"}}}
+    {h2, "0.24.0", {git, "https://github.com/benoitc/erlang_h2.git", {tag, "0.24.0"}}}
 ]}.
 ```
 
@@ -64,6 +64,7 @@ Options to `h2:connect/3`:
   cacerts      => [binary()],
   settings     => h2_settings:settings(),
   notify_stream_available => boolean(), %% default: false
+  socket_active => once | 1..32767,     %% default: 16 on ssl, once on tcp
   timeout      => timeout()}
 ```
 
@@ -155,8 +156,15 @@ Handler = fun(Conn, StreamId, <<"GET">>, <<"/">>, _Headers) ->
 end.
 ```
 
-Use the granular `send_response/4` + `send_data/4` (or `send_data/4` in chunks)
-when the body is streamed or produced incrementally.
+Use the fire-and-forget `h2:respond_async/5` cast when a worker exits right
+after sending a complete response and does not need to wait for the socket
+write: it checks whether the connection is alive up front (returning
+`{error, closed}` when dead), reuses the same outbound response batching
+(coalescing with `respond/5` and `consume_async/3`), handles CONTINUATION and
+CONNECT fallbacks inside the connection, and resets open streams with
+`INTERNAL_ERROR` if outbound validation or the 1 MiB buffer cap rejects the
+response. Use the granular `send_response/4` + `send_data/4` (or `send_data/4`
+in chunks) when the body is streamed or produced incrementally.
 
 ### Responses with no content
 
@@ -191,6 +199,7 @@ Options to `h2:start_server/2,3`:
   acceptors               => pos_integer(),       %% default: schedulers
   backlog                 => pos_integer(),       %% listen queue, default: 1024
   transport               => ssl | tcp,           %% default: ssl
+  socket_active           => once | 1..32767,     %% default: 16 on ssl, once on tcp
   goaway_timeout          => timeout(),           %% graceful shutdown bound, default: 3000
   enable_connect_protocol => boolean()}           %% RFC 8441, default: false
 ```

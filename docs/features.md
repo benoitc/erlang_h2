@@ -79,6 +79,7 @@ h2:server_port/1
 h2:serve_socket/2       %% serve a socket you accepted and handshook yourself
 h2:send_response/4,5    %% /5 takes #{report_peer_settings => true}
 h2:respond/5            %% combined headers+body fast path (coalesced & batched)
+h2:respond_async/5      %% fire-and-forget cast variant of respond/5 (coalesced)
 
 %% Inspection
 h2:get_settings/1
@@ -118,6 +119,7 @@ All per-stream events (`response`, `informational`, `data`, `trailers`, `stream_
 - **Bodyless-request fast path (`request_end_stream`):** `request_end_stream => true` (default `false`) emits `{h2, Conn, {request, StreamId, Method, Path, Headers, EndStream}}` and skips emitting or buffering the synthetic trailing `{data, StreamId, <<>>, true}` when `EndStream =:= true`.
 - **Handler metadata and callbacks:** 6-arity handlers (`fun/6` or `Mod:handle_request/6`, preferred over `Mod:handle_request/5`) receive cached `ConnInfo = #{peer := Peer, peercert := PeerCert}` read once at connection startup.
 - **Connection-wide receive defaults:** `flow_control => manual` enables manual receive flow control from byte 0 of every accepted stream; `stream_handler => Pid` sets a default per-stream event receiver (overridable per stream with `set_stream_handler/3,4`).
+- **Bounded socket activation (`socket_active`):** `socket_active => once | 1..32767` (client and server) controls inbound socket activation in live states. TLS (`ssl`) defaults to `16` (re-arming on `{ssl_passive, Socket}` to avoid 15/16 per-read `ssl:setopts` calls while bounding unread mailbox data to at most 16 TLS records), cleartext (`gen_tcp`) defaults to `once`, and `closing` always switches back to `{active, once}`.
 - **`TCP_NODELAY`:** enabled by default on built-in TLS and cleartext server listeners (`ssl_opts => [{nodelay, false}]` overrides on TLS listeners; cleartext TCP listeners always enable `{nodelay, true}`; `serve_socket/2` leaves socket options to the caller).
 
 `peer_settings` is sent only with the `notify_peer_settings => true` connect option, after each peer SETTINGS frame is applied and acknowledged (the first one included). On the server, a handler module may export `handle_peer_settings(Conn, Settings)` to receive the same map.
