@@ -197,13 +197,14 @@ HTTP/2 has a window per stream and one per connection, in each direction.
   `WINDOW_UPDATE` drains that stream directly. `h2:send_data/5` with
   `#{block => Timeout}` parks the caller until its buffered bytes are written
   to the transport (`ok` only after the write succeeds), the timeout fires, or
-  the stream/connection fails. Consecutive compatible `h2:respond/5` calls and
-  `h2:consume_async/3` `WINDOW_UPDATE` frames accumulate in a strict-FIFO
-  outbound batch (capped at 64 items and 64 KiB wire bytes counting every frame
-  header) and flush before any other event or on a mailbox-tail flush message,
-  preserving state-machine and HPACK ordering without delaying single-stream
-  responses. Transport write failures stop the connection and fail all affected
-  callers and parked waiters consistently.
+  the stream/connection fails. Consecutive compatible `h2:respond/5` calls,
+  fire-and-forget `h2:respond_async/5` casts, and `h2:consume_async/3`
+  `WINDOW_UPDATE` frames accumulate in a strict-FIFO outbound batch (capped at
+  64 items and 64 KiB wire bytes counting every frame header) and flush before
+  any other event or on a mailbox-tail flush message, preserving state-machine
+  and HPACK ordering without delaying single-stream responses. Transport write
+  failures stop the connection and fail all affected callers and parked waiters
+  consistently.
 
 A CONNECT stream becomes a **tunnel** only when its 2xx response is sent or
 received. From then on DATA is opaque bytes, body-length rules do not apply,

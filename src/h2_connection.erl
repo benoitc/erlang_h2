@@ -29,7 +29,8 @@
 -export([activate/1]).
 -export([wait_connected/1, wait_connected/2]).
 -export([send_request/4, send_request/5, send_request_headers/3, send_request_headers/4,
-         send_response/4, send_response/5, respond/5, send_data/3, send_data/4, send_data/5]).
+         send_response/4, send_response/5, respond/5, respond_async/5,
+         send_data/3, send_data/4, send_data/5]).
 -export([set_stream_handler/3, set_stream_handler/4, unset_stream_handler/2]).
 -export([consume/3, consume_async/3]).
 -export([send_trailers/3]).
@@ -116,6 +117,12 @@
 -define(GATHER_MAX_BYTES, 65536).
 %% Exact wire size of a WINDOW_UPDATE frame (9-byte header + 4-byte increment).
 -define(WINDOW_UPDATE_WIRE_BYTES, 13).
+%% Bounded `{active, N}' defaults and OTP setopts upper bound (inet/ssl accept
+%% 1..32767). Defaulting TLS to `{active, 16}' eliminates 15/16 per-read
+%% `ssl:setopts([{active, once}])' calls while strictly bounding unread mailbox
+%% data to at most 16 TLS records (~256 KiB).
+-define(DEFAULT_TLS_SOCKET_ACTIVE, 16).
+-define(MAX_SOCKET_ACTIVE, 32767).
 
 %% Stream states per RFC 7540 Section 5.1
 -record(stream, {
@@ -201,6 +208,9 @@
     mode :: client | server,
     socket :: gen_tcp:socket() | ssl:sslsocket(),
     transport :: gen_tcp | ssl,
+    %% Inbound socket active mode in live states (`once' or bounded `1..32767').
+    %% `closing' always switches back to `{active, once}'.
+    socket_active = once :: once | 1..32767,
     owner :: pid(),
     %% Monitor on the current owner, taken in init/1 and moved by
     %% controlling_process/2. A connection from start/4 has no link, so this
@@ -392,10 +402,10 @@ start_link(Mode, Socket, Owner, Opts) ->
 
 %% @doc Check the connection options a caller can get wrong:
 %% `connection_window_size', `max_body_size', `goaway_timeout',
-%% `flow_control', `stream_handler' and `request_end_stream'. start/4 and
-%% start_link/4 call it, so do the h2 calls that would otherwise open or take a
-%% socket first. Checked before the start rather than in init/1: a failing
-%% init/1 logs a crash report for what is a caller error.
+%% `flow_control', `stream_handler', `request_end_stream', and `socket_active'.
+%% start/4 and start_link/4 call it, so do the h2 calls that would otherwise
+%% open or take a socket first. Checked before the start rather than in init/1:
+%% a failing init/1 logs a crash report for what is a caller error.
 -spec check_opts(map()) -> ok | {error, term()}.
 check_opts(Opts) ->
     case maps:get(connection_window_size, Opts, ?DEFAULT_INITIAL_WINDOW_SIZE) of
@@ -427,8 +437,16 @@ check_embedder_opts(Opts) ->
 
 check_request_end_stream_opt(Opts) ->
     case maps:get(request_end_stream, Opts, false) of
-        B when is_boolean(B) -> ok;
+        B when is_boolean(B) -> check_socket_active_opt(Opts);
         Bad -> {error, {invalid_option, {request_end_stream, Bad}}}
+    end.
+
+check_socket_active_opt(Opts) ->
+    case maps:find(socket_active, Opts) of
+        error -> ok;
+        {ok, once} -> ok;
+        {ok, N} when is_integer(N), N >= 1, N =< ?MAX_SOCKET_ACTIVE -> ok;
+        {ok, Bad} -> {error, {invalid_option, {socket_active, Bad}}}
     end.
 
 %% @doc Wait for the connection to reach connected state.
@@ -530,6 +548,23 @@ send_response(Conn, StreamId, Status, Headers, Opts) when is_map(Opts) ->
     ok | need_fallback | {error, term()}.
 respond(Conn, StreamId, Status, Headers, Body) ->
     gen_statem:call(Conn, {respond, StreamId, Status, Headers, Body}).
+
+%% @doc Fire-and-forget variant of respond/5: checks process liveness up front
+%% (returning `{error, closed}' when dead) and sends a gen_statem cast so
+%% consecutive responses coalesce in #state.out_batch_* without monitor/alias
+%% overhead or reply wakeups for exiting workers.
+-spec respond_async(pid(), non_neg_integer(), non_neg_integer(),
+                    [{binary(), binary()}], binary()) ->
+    ok | {error, closed}.
+respond_async(Conn, StreamId, Status, Headers, Body)
+  when is_pid(Conn), is_binary(Body) ->
+    case erlang:is_process_alive(Conn) of
+        true ->
+            gen_statem:cast(Conn, {respond_async, StreamId, Status, Headers, Body}),
+            ok;
+        false ->
+            {error, closed}
+    end.
 
 %% @doc Send data on a stream.
 -spec send_data(pid(), non_neg_integer(), binary()) -> ok | {error, term()}.
@@ -730,6 +765,13 @@ init({Mode, Socket, Owner, Opts}) ->
         gen_tcp -> <<"http">>
     end,
 
+    %% Default bounded `{active, 16}' on TLS, `{active, once}' on TCP.
+    DefaultSocketActive = case Transport of
+        ssl     -> ?DEFAULT_TLS_SOCKET_ACTIVE;
+        gen_tcp -> once
+    end,
+    SocketActive = maps:get(socket_active, Opts, DefaultSocketActive),
+
     %% Initialize HPACK contexts
     EncodeCtx = h2_hpack:new_context(h2_settings:get(header_table_size, PeerSettings)),
     DecodeCtx = h2_hpack:new_context(h2_settings:get(header_table_size, LocalSettings)),
@@ -744,6 +786,7 @@ init({Mode, Socket, Owner, Opts}) ->
         mode = Mode,
         socket = Socket,
         transport = Transport,
+        socket_active = SocketActive,
         owner = Owner,
         %% An owner that is already dead gives an immediate 'DOWN', so the
         %% connection cannot outlive it.
@@ -854,9 +897,10 @@ preface(info, {timeout, Timer, settings_timeout}, #state{settings_timer = Timer}
     State1 = send_goaway_frame(0, settings_timeout, State),
     {next_state, closing, State1};
 
-preface({call, From}, activate, #state{mode = Mode, transport = Transport, socket = Socket} = State) ->
+preface({call, From}, activate, #state{mode = Mode, transport = Transport,
+                                       socket = Socket, socket_active = Active} = State) ->
     %% Socket ownership has been transferred, now we can send and receive.
-    case set_active(Transport, Socket) of
+    case set_active(Transport, Socket, Active) of
         ok ->
             State0 = case Mode of
                 client -> send_preface(State);
@@ -887,6 +931,8 @@ settings(enter, _OldState, State) ->
 
 settings({call, From}, {respond, StreamId, Status, Headers, Body}, State) ->
     handle_respond(From, StreamId, Status, Headers, Body, State);
+settings(cast, {respond_async, StreamId, Status, Headers, Body}, State) ->
+    handle_respond_async(StreamId, Status, Headers, Body, State);
 settings(cast, {consume_async, StreamId, ByteCount}, State) ->
     handle_consume_async(StreamId, ByteCount, State);
 settings(info, flush_out_batch, State) ->
@@ -964,6 +1010,8 @@ connected(enter, _OldState, #state{settings_timer = Timer, waiters = Waiters,
 
 connected({call, From}, {respond, StreamId, Status, Headers, Body}, State) ->
     handle_respond(From, StreamId, Status, Headers, Body, State);
+connected(cast, {respond_async, StreamId, Status, Headers, Body}, State) ->
+    handle_respond_async(StreamId, Status, Headers, Body, State);
 connected(cast, {consume_async, StreamId, ByteCount}, State) ->
     handle_consume_async(StreamId, ByteCount, State);
 connected(info, flush_out_batch, State) ->
@@ -1019,6 +1067,8 @@ goaway_sent(enter, _OldState, State) ->
 
 goaway_sent({call, From}, {respond, StreamId, Status, Headers, Body}, State) ->
     handle_respond(From, StreamId, Status, Headers, Body, State);
+goaway_sent(cast, {respond_async, StreamId, Status, Headers, Body}, State) ->
+    handle_respond_async(StreamId, Status, Headers, Body, State);
 goaway_sent(cast, {consume_async, StreamId, ByteCount}, State) ->
     handle_consume_async(StreamId, ByteCount, State);
 goaway_sent(info, flush_out_batch, State) ->
@@ -1096,6 +1146,8 @@ goaway_received(enter, _OldState, State) ->
 
 goaway_received({call, From}, {respond, StreamId, Status, Headers, Body}, State) ->
     handle_respond(From, StreamId, Status, Headers, Body, State);
+goaway_received(cast, {respond_async, StreamId, Status, Headers, Body}, State) ->
+    handle_respond_async(StreamId, Status, Headers, Body, State);
 goaway_received(cast, {consume_async, StreamId, ByteCount}, State) ->
     handle_consume_async(StreamId, ByteCount, State);
 goaway_received(info, flush_out_batch, State) ->
@@ -1153,7 +1205,7 @@ closing(enter, _OldState, #state{socket = Socket, transport = Transport,
     _ = shutdown_write(Transport, Socket),
     Replies = [{reply, From, {error, ErrorCode}} || From <- Waiters],
     State1 = State#state{waiters = []},
-    case set_active(Transport, Socket) of
+    case set_active(Transport, Socket, once) of
         ok ->
             Timer = erlang:start_timer(?CLOSE_TIMEOUT_MS, self(), close_timeout),
             {keep_state, State1#state{close_timer = Timer}, Replies};
@@ -1180,12 +1232,12 @@ closing(info, {tcp, Socket, _Data}, #state{socket = Socket} = State) ->
     %% so without re-arming it the peer's close would never be seen and the
     %% connection would wait for close_timeout. If re-arming fails, the
     %% socket is already gone and no tcp_closed will arrive.
-    case set_active(gen_tcp, Socket) of
+    case set_active(gen_tcp, Socket, once) of
         ok -> {keep_state, State};
         {error, _} -> {stop, {shutdown, closed}, State}
     end;
 closing(info, {ssl, Socket, _Data}, #state{socket = Socket} = State) ->
-    case set_active(ssl, Socket) of
+    case set_active(ssl, Socket, once) of
         ok -> {keep_state, State};
         {error, _} -> {stop, {shutdown, closed}, State}
     end;
@@ -1223,7 +1275,7 @@ handle_data(StateName, Data, #state{buffer = Buffer, mode = Mode, preface_receiv
                     State2 = State1#state{buffer = Rest, preface_received = true},
                     process_frames(StateName, State2);
                 need_more ->
-                    case set_active(State1#state.transport, State1#state.socket) of
+                    case rearm_after_data(State1) of
                         ok ->
                             {keep_state, State1};
                         {error, Reason} ->
@@ -1273,7 +1325,7 @@ process_frames_1(StateName, #state{buffer = Buffer, local_max_frame_size = MaxFr
                     {next_state, closing, NewState1}
             end;
         {more, _Needed} ->
-            case set_active(State#state.transport, State#state.socket) of
+            case rearm_after_data(State) of
                 ok ->
                     %% Determine the correct state based on connection conditions
                     determine_state_transition(StateName, State);
@@ -2873,6 +2925,199 @@ handle_respond(From, _StreamId, _Status, _Headers, _Body, State) ->
              ErrReplies ++ [{reply, From, {error, not_server}}], State1}
     end.
 
+%% Fire-and-forget combined response (status + headers + full body). Reuses
+%% stage_respond/5 and #state.out_batch_* coalescing without adding a caller
+%% reply entry. Handles `need_fallback' (oversized headers needing CONTINUATION
+%% frames, or CONNECT streams) inside h2_connection after flushing out_batch so
+%% responses are never dropped. On outbound validation or send-buffer cap
+%% errors against an open/half_closed_remote stream that has not yet sent a
+%% final response, flushes out_batch and resets the stream with
+%% RST_STREAM(INTERNAL_ERROR) without counting against the MadeYouReset
+%% peer-abuse budget (CVE-2025-8671). Closed/unknown/already-responded streams
+%% and non-server connections are silently ignored.
+handle_respond_async(StreamId, Status, Headers, Body, #state{mode = server} = State) ->
+    case stage_respond(StreamId, Status, Headers, Body, State) of
+        {staged, IoData, WireBytes, ClosedSid, State1} ->
+            enqueue_out_batch_async(StreamId, Status, Headers, Body,
+                                    IoData, WireBytes, ClosedSid, State, State1);
+        {reply_only, Reply} ->
+            handle_respond_async_reply_only(Reply, StreamId, Status, Headers,
+                                            Body, State, [])
+    end;
+handle_respond_async(_StreamId, _Status, _Headers, _Body, State) ->
+    {keep_state, State}.
+
+enqueue_out_batch_async(StreamId, Status, Headers, Body,
+                        _IoData, WireBytes, _ClosedSid,
+                        #state{out_batch_count = Count,
+                               out_batch_bytes = Bytes} = OrigState,
+                        _State1)
+  when Count > 0, Bytes + WireBytes > ?GATHER_MAX_BYTES ->
+    case flush_out_batch(OrigState) of
+        {ok, FlushedState, PrevReplies} ->
+            case stage_respond(StreamId, Status, Headers, Body, FlushedState) of
+                {staged, Io2, Wire2, Closed2, State2} ->
+                    State3 = append_out_batch_async(Io2, Wire2, Closed2, State2),
+                    case should_flush_now(State3) of
+                        true ->
+                            case flush_out_batch(State3) of
+                                {ok, State4, MoreReplies} ->
+                                    keep_state_with_replies(
+                                        State4, PrevReplies ++ MoreReplies);
+                                {error, Reason, ErrReplies, State4} ->
+                                    stop_with_replies(
+                                        {shutdown, {send_failed, Reason}},
+                                        PrevReplies ++ ErrReplies, State4)
+                            end;
+                        false ->
+                            keep_state_with_replies(
+                                schedule_out_flush(State3), PrevReplies)
+                    end;
+                {reply_only, Reply} ->
+                    handle_respond_async_reply_only(Reply, StreamId, Status,
+                                                    Headers, Body,
+                                                    FlushedState, PrevReplies)
+            end;
+        {error, Reason, ErrReplies, StateErr} ->
+            stop_with_replies({shutdown, {send_failed, Reason}},
+                              ErrReplies, StateErr)
+    end;
+enqueue_out_batch_async(_StreamId, _Status, _Headers, _Body,
+                        IoData, WireBytes, ClosedSid, _OrigState, State1) ->
+    State2 = append_out_batch_async(IoData, WireBytes, ClosedSid, State1),
+    case should_flush_now(State2) of
+        true ->
+            case flush_out_batch(State2) of
+                {ok, State3, Replies} ->
+                    keep_state_with_replies(State3, Replies);
+                {error, Reason, ErrReplies, State3} ->
+                    stop_with_replies({shutdown, {send_failed, Reason}},
+                                      ErrReplies, State3)
+            end;
+        false ->
+            {keep_state, schedule_out_flush(State2)}
+    end.
+
+append_out_batch_async(IoData, WireBytes, ClosedSid,
+                       #state{out_batch_io = IoAcc, out_batch_bytes = Bytes,
+                              out_batch_count = Count,
+                              out_batch_close_ids = CloseIds} = State) ->
+    CloseIds1 = case ClosedSid of
+        undefined -> CloseIds;
+        Sid       -> [Sid | CloseIds]
+    end,
+    State#state{
+        out_batch_io = [IoData | IoAcc],
+        out_batch_bytes = Bytes + WireBytes,
+        out_batch_count = Count + 1,
+        out_batch_close_ids = CloseIds1
+    }.
+
+keep_state_with_replies(State, []) ->
+    {keep_state, State};
+keep_state_with_replies(State, Replies) ->
+    {keep_state, State, Replies}.
+
+handle_respond_async_reply_only(need_fallback, StreamId, Status, Headers,
+                                Body, State, PrevReplies) ->
+    case flush_out_batch(State) of
+        {ok, State1, BatchReplies} ->
+            respond_async_fallback(StreamId, Status, Headers, Body,
+                                   PrevReplies ++ BatchReplies, State1);
+        {error, Reason, ErrReplies, State1} ->
+            stop_with_replies({shutdown, {send_failed, Reason}},
+                              PrevReplies ++ ErrReplies, State1)
+    end;
+handle_respond_async_reply_only({error, _Reason}, StreamId, _Status, _Headers,
+                                _Body, #state{streams = Streams} = State,
+                                PrevReplies) ->
+    case maps:find(StreamId, Streams) of
+        {ok, #stream{state = StreamState, response_seen_final = false}}
+          when StreamState =:= open; StreamState =:= half_closed_remote ->
+            case flush_out_batch(State) of
+                {ok, State1, BatchReplies} ->
+                    %% RFC 9113 §5.4.2 / §7: reset the open stream with
+                    %% INTERNAL_ERROR so the client does not hang on a
+                    %% server-side validation/cap failure. Never call
+                    %% sent_rst/3 — server faults must not count toward
+                    %% the peer MadeYouReset budget (CVE-2025-8671).
+                    case send_frame(h2_frame:rst_stream(StreamId, internal_error),
+                                    State1) of
+                        ok ->
+                            State2 = close_stream(StreamId, rst_sent, State1),
+                            keep_state_with_replies(
+                                State2, PrevReplies ++ BatchReplies);
+                        {error, SendReason} ->
+                            stop_with_replies(
+                                {shutdown, {send_failed, SendReason}},
+                                PrevReplies ++ BatchReplies,
+                                fail_all_send_waiters(SendReason, State1))
+                    end;
+                {error, FlushReason, ErrReplies, State1} ->
+                    stop_with_replies({shutdown, {send_failed, FlushReason}},
+                                      PrevReplies ++ ErrReplies, State1)
+            end;
+        _ ->
+            %% Closed/unknown stream, half_closed_local, or already responded
+            %% (`final_response_sent'): silently ignore.
+            keep_state_with_replies(State, PrevReplies)
+    end.
+
+%% In-connection fallback for respond_async/5 when stage_respond/5 returned
+%% `need_fallback' (oversized headers needing CONTINUATION frames per RFC 9113
+%% §4.2/§6.10, or a CONNECT stream per RFC 9113 §8.5). Any pending out_batch
+%% has already been flushed; headers and body cap were validated by
+%% stage_respond/5.
+respond_async_fallback(StreamId, Status, Headers, Body, Replies,
+                       #state{streams = Streams, encode_context = EncCtx} = State) ->
+    case maps:find(StreamId, Streams) of
+        {ok, #stream{state = StreamState, request_method = ReqMethod,
+                     response_seen_final = false} = Stream}
+          when StreamState =:= open; StreamState =:= half_closed_remote ->
+            IsTunnel = ReqMethod =:= <<"CONNECT">>
+                       andalso Status >= 200 andalso Status < 300,
+            AllHeaders = [{<<":status">>, integer_to_binary(Status)}
+                          | h2_headers:outbound_response_headers(Status, Headers)],
+            {HeaderBlock, EncCtx1} = h2_hpack:encode(AllHeaders, EncCtx),
+            NoContent = h2_headers:no_content_status(ReqMethod, Status),
+            case send_header_block(StreamId, HeaderBlock, NoContent, State) of
+                {error, SendReason} ->
+                    stop_with_replies({shutdown, {send_failed, SendReason}},
+                                      Replies,
+                                      fail_all_send_waiters(SendReason, State));
+                ok when NoContent ->
+                    NewState = after_local_end(StreamState),
+                    Stream1 = Stream#stream{response_headers = AllHeaders,
+                                            tunnel = IsTunnel,
+                                            response_seen_final = true,
+                                            no_content_sent = true,
+                                            state = NewState},
+                    State1 = put_stream(StreamId, Stream1,
+                                        State#state{encode_context = EncCtx1}),
+                    State2 = close_if_ended(StreamId, NewState, State1),
+                    keep_state_with_replies(State2, Replies);
+                ok ->
+                    Stream1 = Stream#stream{response_headers = AllHeaders,
+                                            tunnel = IsTunnel,
+                                            response_seen_final = true,
+                                            send_buffer = Body,
+                                            pending_end_stream = true},
+                    State1 = put_stream(StreamId, Stream1,
+                                        State#state{encode_context = EncCtx1}),
+                    case flush_stream(StreamId, State1) of
+                        {ok, State2} ->
+                            keep_state_with_replies(State2, Replies);
+                        {error, SendReason, State2} ->
+                            stop_with_replies(
+                                {shutdown, {send_failed, SendReason}},
+                                Replies,
+                                fail_all_send_waiters(SendReason, State2))
+                    end
+            end;
+        _ ->
+            keep_state_with_replies(State, Replies)
+    end.
+
 %% Add a staged response to the pending outbound batch, enforcing both the
 %% response-count cap (?GATHER_MAX_RESPONSES) and byte budget (?GATHER_MAX_BYTES).
 %% If appending this response to an existing non-empty batch would exceed the
@@ -3918,6 +4163,15 @@ handle_common(info, {tcp_error, Socket, Reason}, _StateName, #state{socket = Soc
     {stop, {shutdown, {tcp_error, Reason}}, State};
 handle_common(info, {ssl_error, Socket, Reason}, _StateName, #state{socket = Socket} = State) ->
     {stop, {shutdown, {ssl_error, Reason}}, State};
+%% Bounded `{active, N}' replenishment across live states (`preface',
+%% `settings', `connected', `goaway_sent', `goaway_received'). Ignored in
+%% `closing', which switches back to `{active, once}' on enter.
+handle_common(info, {tcp_passive, Socket}, StateName, #state{socket = Socket} = State)
+  when StateName =/= closing ->
+    handle_socket_passive(State);
+handle_common(info, {ssl_passive, Socket}, StateName, #state{socket = Socket} = State)
+  when StateName =/= closing ->
+    handle_socket_passive(State);
 %% Fire-and-forget stream cancellation: valid in every state where streams
 %% exist (settings, connected, goaway_sent, goaway_received; RFC 9113 §6.8),
 %% and ignored in preface/closing. Any pending out_batch has already been
@@ -4692,10 +4946,25 @@ over_sent_rst_budget(#state{sent_rst_flood = {Bucket, Count}}) ->
 %% Internal: Utilities
 %% ============================================================================
 
-set_active(gen_tcp, Socket) ->
-    inet:setopts(Socket, [{active, once}]);
-set_active(ssl, Socket) ->
-    ssl:setopts(Socket, [{active, once}]).
+set_active(gen_tcp, Socket, Active) ->
+    inet:setopts(Socket, [{active, Active}]);
+set_active(ssl, Socket, Active) ->
+    ssl:setopts(Socket, [{active, Active}]).
+
+rearm_after_data(#state{socket_active = once, transport = Transport,
+                        socket = Socket}) ->
+    set_active(Transport, Socket, once);
+rearm_after_data(#state{socket_active = N}) when is_integer(N) ->
+    ok.
+
+handle_socket_passive(#state{transport = Transport, socket = Socket,
+                             socket_active = Active} = State) ->
+    case set_active(Transport, Socket, Active) of
+        ok ->
+            {keep_state, State};
+        {error, Reason} ->
+            stop_and_notify_waiters({shutdown, {socket_error, Reason}}, State)
+    end.
 
 shutdown_write(gen_tcp, Socket) ->
     gen_tcp:shutdown(Socket, write);
@@ -5824,4 +6093,163 @@ cancel_stream_async_fault_and_success_test() ->
     after
         h2_fault_transport:stop(FaultSockOk)
     end.
+
+%% White-box tests for respond_async out_batch fault handling, byte-budget
+%% overflow, CONTINUATION fallback faults, RST_STREAM(internal_error) faults,
+%% and preface/closing no-op gating.
+respond_async_whitebox_faults_and_states_test() ->
+    %% (a) Batch flush failure with ONLY respond_async in batch returns plain
+    %%     {stop, ...} and settles parked blocking waiters once.
+    FaultSock1 = h2_fault_transport:start([{error, closed}]),
+    try
+        Tag3 = make_ref(),
+        T3 = erlang:start_timer(5000, self(), send_timeout),
+        S0 = fault_test_state(FaultSock1, 65535),
+        St1 = #stream{id = 1, state = half_closed_remote, window_size = 65535,
+                      recv_window_size = 65535, request_method = <<"GET">>},
+        St3 = #stream{id = 3, state = open, window_size = 0,
+                      recv_window_size = 65535, send_buffer = <<"parked">>,
+                      response_seen_final = true,
+                      send_waiters = [{{self(), Tag3}, T3}]},
+        S1 = enqueue_send(3, St3, put_stream(3, St3, put_stream(1, St1, S0))),
+        {keep_state, S2} = connected(cast, {respond_async, 1, 200, [], <<"hi">>}, S1),
+        ?assertEqual(1, S2#state.out_batch_count),
+        ?assertEqual([], S2#state.out_batch_replies),
+        receive flush_out_batch -> ok after 100 -> error(no_flush_msg) end,
+        ?assertMatch({stop, {shutdown, {send_failed, closed}}, _},
+                     connected(info, flush_out_batch, S2)),
+        ?assertEqual([{error, closed}], drain_tag_replies(Tag3)),
+        ?assertEqual(false, erlang:read_timer(T3))
+    after
+        h2_fault_transport:stop(FaultSock1)
+    end,
+
+    %% (b) Byte-budget overflow flushes earlier sync respond/5 (replying ok)
+    %%     before staging the new respond_async.
+    FaultSock2 = h2_fault_transport:start([ok, ok]),
+    try
+        FromB = {self(), make_ref()},
+        SB0 = (fault_test_state(FaultSock2, 65535))#state{
+            out_batch_io = [<<"prior-batch">>],
+            out_batch_bytes = ?GATHER_MAX_BYTES - 5,
+            out_batch_count = 1,
+            out_batch_replies = [{reply, FromB, ok}],
+            out_flush_scheduled = true
+        },
+        StB1 = #stream{id = 1, state = half_closed_remote, window_size = 65535,
+                       recv_window_size = 65535, request_method = <<"GET">>},
+        SB1 = put_stream(1, StB1, SB0),
+        {keep_state, SB2, [{reply, FromB, ok}]} =
+            connected(cast, {respond_async, 1, 200, [], <<"next">>}, SB1),
+        ?assertEqual(1, SB2#state.out_batch_count),
+        ?assertEqual([], SB2#state.out_batch_replies),
+        ?assertEqual([<<"prior-batch">>], h2_fault_transport:writes(FaultSock2)),
+        {keep_state, SB3, []} = connected(info, flush_out_batch, SB2),
+        ?assertEqual(0, SB3#state.out_batch_count),
+        ?assertEqual(2, length(h2_fault_transport:writes(FaultSock2)))
+    after
+        h2_fault_transport:stop(FaultSock2)
+    end,
+
+    %% (c) need_fallback (oversized headers) flushes prior sync respond/5
+    %%     successfully, then if header write fails stops while STILL replying
+    %%     ok to the flushed sync caller.
+    FaultSock3 = h2_fault_transport:start([ok, {error, closed}]),
+    try
+        FromC = {self(), make_ref()},
+        SC0 = fault_test_state(FaultSock3, 65535 * 4),
+        StC1 = #stream{id = 1, state = half_closed_remote, window_size = 65535,
+                       recv_window_size = 65535, request_method = <<"GET">>},
+        StC3 = #stream{id = 3, state = half_closed_remote, window_size = 65535,
+                       recv_window_size = 65535, request_method = <<"GET">>},
+        SC1 = put_stream(3, StC3, put_stream(1, StC1, SC0)),
+        {keep_state, SC2} = connected({call, FromC}, {respond, 1, 200, [], <<"s1">>}, SC1),
+        receive flush_out_batch -> ok after 100 -> error(no_flush_msg) end,
+        BigHdr = [{<<"x-big">>, binary:copy(<<$h>>, 30000)}],
+        {stop_and_reply, {shutdown, {send_failed, closed}},
+         [{reply, FromC, ok}], _SC3} =
+            connected(cast, {respond_async, 3, 200, BigHdr, <<"body">>}, SC2),
+        ?assertEqual(2, length(h2_fault_transport:writes(FaultSock3)))
+    after
+        h2_fault_transport:stop(FaultSock3)
+    end,
+
+    %% (d) Outbound validation failure RST_STREAM(internal_error) write error
+    %%     stops cleanly without bumping MadeYouReset sent_rst_flood.
+    FaultSock4 = h2_fault_transport:start([{error, timeout}]),
+    try
+        SD0 = fault_test_state(FaultSock4, 65535),
+        StD1 = #stream{id = 1, state = half_closed_remote, window_size = 65535,
+                       recv_window_size = 65535, request_method = <<"GET">>},
+        SD1 = put_stream(1, StD1, SD0),
+        {stop, {shutdown, {send_failed, timeout}}, SDOut} =
+            connected(cast, {respond_async, 1, 200, [{<<"Bad">>, <<"1">>}], <<"x">>}, SD1),
+        ?assertEqual([<<4:24, ?RST_STREAM:8, 0:8, 0:1, 1:31, 2:32>>],
+                     h2_fault_transport:writes(FaultSock4)),
+        ?assertEqual({0, 0}, SDOut#state.sent_rst_flood)
+    after
+        h2_fault_transport:stop(FaultSock4)
+    end,
+
+    %% (e) preface and closing ignore respond_async with zero writes.
+    FaultSock5 = h2_fault_transport:start([]),
+    try
+        SE0 = fault_test_state(FaultSock5, 65535),
+        StE1 = #stream{id = 1, state = half_closed_remote, window_size = 65535,
+                       recv_window_size = 65535, request_method = <<"GET">>},
+        SE1 = put_stream(1, StE1, SE0),
+        ?assertMatch({keep_state, _},
+                     preface(cast, {respond_async, 1, 200, [], <<"no">>}, SE1)),
+        ?assertMatch({keep_state, _},
+                     closing(cast, {respond_async, 1, 200, [], <<"no">>}, SE1)),
+        ?assertEqual([], h2_fault_transport:writes(FaultSock5))
+    after
+        h2_fault_transport:stop(FaultSock5)
+    end.
+
+%% White-box tests for bounded `{active, N}` passive replenishment across live
+%% states, closing ignoring stale passive messages and switching to `{active, once}`,
+%% and socket error handling on passive re-arm.
+socket_active_passive_and_closing_test() ->
+    lists:foreach(fun(Transport) ->
+        PassiveTag = case Transport of
+            gen_tcp -> tcp_passive;
+            ssl -> ssl_passive
+        end,
+        {Client, Server, Cleanup} = test_socket_pair(Transport),
+        try
+            S0 = (test_closing_state(Transport, Server, []))#state{
+                socket_active = 16,
+                goaway_sent = false,
+                goaway_error = no_error
+            },
+            %% Live states re-arm `{active, 16}` on passive message.
+            lists:foreach(fun(StateName) ->
+                ?assertMatch({keep_state, _},
+                             handle_common(info, {PassiveTag, Server}, StateName, S0))
+            end, [preface, settings, connected, goaway_sent, goaway_received]),
+
+            %% Entering `closing` switches back to `{active, once}` even when
+            %% socket_active = 16, and stale passive messages in `closing` are ignored.
+            {keep_state, SClose, []} = closing(enter, connected, S0#state{goaway_sent = true}),
+            ?assert(is_reference(SClose#state.close_timer)),
+            ok = cancel_timer(SClose#state.close_timer),
+            ?assertMatch({keep_state, _},
+                         closing(info, {PassiveTag, Server}, SClose)),
+
+            %% On a closed socket, passive re-arm in a live state fails cleanly
+            %% and notifies any wait_connected waiters.
+            ok = Transport:close(Client),
+            ok = Transport:close(Server),
+            From = {self(), make_ref()},
+            SWait = S0#state{waiters = [From]},
+            ?assertMatch({stop_and_reply, {shutdown, {socket_error, _}},
+                          [{reply, From, {error, {socket_error, _}}}], _},
+                         handle_common(info, {PassiveTag, Server}, settings, SWait)),
+            ?assertMatch({stop, {shutdown, {socket_error, _}}, _},
+                         handle_common(info, {PassiveTag, Server}, connected, S0))
+        after
+            Cleanup()
+        end
+    end, [gen_tcp, ssl]).
 -endif.

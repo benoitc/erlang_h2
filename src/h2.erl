@@ -98,7 +98,7 @@
 -export([start_server/2, start_server/3, stop_server/1, server_port/1]).
 -export([serve_socket/2]).
 -export([send_response/4, send_response/5]).
--export([respond/5]).
+-export([respond/5, respond_async/5]).
 
 %% Common API
 -export([send_data/3, send_data/4, send_data/5]).
@@ -152,6 +152,12 @@
     %% connection stays open until the streams still open have ended, or
     %% this many milliseconds have passed. Default 3000.
     goaway_timeout => timeout(),
+    %% Inbound socket active mode: `once' re-arms `{active, once}' after every
+    %% read; a positive integer `N' (1..32767) uses bounded `{active, N}' and
+    %% re-arms on `{ssl_passive, Socket}' / `{tcp_passive, Socket}' (switching
+    %% back to `{active, once}' on closing). Defaults to `16' on TLS (`ssl')
+    %% and `once' on cleartext (`gen_tcp').
+    socket_active => once | 1..32767,
     timeout => timeout(),
     connect_timeout => timeout(),
     sync => boolean()
@@ -225,6 +231,12 @@
     %% connection stays open until the streams still open have ended, or
     %% this many milliseconds have passed. Default 3000.
     goaway_timeout => timeout(),
+    %% Inbound socket active mode: `once' re-arms `{active, once}' after every
+    %% read; a positive integer `N' (1..32767) uses bounded `{active, N}' and
+    %% re-arms on `{ssl_passive, Socket}' / `{tcp_passive, Socket}' (switching
+    %% back to `{active, once}' on closing). Defaults to `16' on TLS (`ssl')
+    %% and `once' on cleartext (`gen_tcp').
+    socket_active => once | 1..32767,
     acceptors => pos_integer(),
     %% RFC 8441: when true, advertise SETTINGS_ENABLE_CONNECT_PROTOCOL=1 and
     %% accept Extended CONNECT requests carrying the `:protocol` pseudo-header.
@@ -339,7 +351,7 @@ connect_tcp(Host, Port, Opts, Timeout) ->
 start_connection(Mode, Socket, Opts) ->
     ConnOpts = maps:with([settings, connection_window_size, notify_peer_settings,
                           notify_stream_available, max_body_size,
-                          goaway_timeout], Opts),
+                          goaway_timeout, socket_active], Opts),
     Timeout = maps:get(timeout, Opts, ?DEFAULT_TIMEOUT_MS),
     %% Not linked: the connection monitors us and reports every close with
     %% `{closed, Reason}', so a server closing it does not kill the caller.
@@ -702,7 +714,7 @@ server_port({_, _, Port}) -> Port.
 %% `server_opts()' map `start_server/2' takes. It reads `handler',
 %% `connection_handler', `handler_mode', and the connection options (`settings',
 %% `enable_connect_protocol', `connection_window_size',
-%% `notify_peer_settings', `max_body_size', `goaway_timeout',
+%% `notify_peer_settings', `max_body_size', `goaway_timeout', `socket_active',
 %% `flow_control', `stream_handler', `request_end_stream'), derived through the
 %% same code the built-in acceptor uses; the listener keys are the caller's
 %% business.
@@ -866,7 +878,7 @@ accept_handshake(Socket, Handler, ConnOpts, HandlerMode) ->
 %% cannot drift.
 conn_opts(Opts) ->
     maps:merge(maps:with([connection_window_size, notify_peer_settings,
-                          max_body_size, goaway_timeout,
+                          max_body_size, goaway_timeout, socket_active,
                           flow_control, stream_handler,
                           request_end_stream], Opts),
                #{settings => maps:get(settings, Opts, #{}),
@@ -1098,6 +1110,23 @@ respond(Conn, StreamId, Status, Headers, Body) ->
         Result ->
             Result
     end.
+
+%% @doc Fire-and-forget variant of {@link respond/5}.
+%% Checks whether `Conn' is alive up front and returns `{error, closed}'
+%% immediately when the connection is gone; otherwise sends an asynchronous
+%% cast without waiting for a reply or socket write. Consecutive
+%% `respond_async/5', `respond/5', and `consume_async/3' operations coalesce in
+%% the connection's strict-FIFO outbound batch (capped at 64 items and 64 KiB
+%% wire bytes). Oversized header blocks (CONTINUATION) and CONNECT responses
+%% are handled inside the connection after flushing any pending batch. Outbound
+%% validation or send-buffer cap errors on an open stream that has not yet sent
+%% a final response reset that stream with `INTERNAL_ERROR' so the peer does
+%% not hang; closed, unknown, or already-responded streams and
+%% `preface'/`closing' states are silently ignored.
+-spec respond_async(connection(), stream_id(), status(), headers(), binary()) ->
+    ok | {error, closed}.
+respond_async(Conn, StreamId, Status, Headers, Body) ->
+    h2_connection:respond_async(Conn, StreamId, Status, Headers, Body).
 
 %% ============================================================================
 %% Common API

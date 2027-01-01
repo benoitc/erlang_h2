@@ -2,6 +2,23 @@
 
 All notable changes to `h2` are documented here. This project follows [Semantic Versioning](https://semver.org/).
 
+## [0.24.0] - 2027-01-01
+
+### Added
+
+- Fire-and-forget asynchronous complete responses let per-request server workers
+  hand off status, headers, and body without waiting for a synchronous reply or
+  socket write, while coalescing consecutive responses and window updates into
+  fewer writes and returning closed immediately if the connection has gone away.
+  Oversized header blocks and tunnel responses are handled inside the
+  connection, and outbound validation or buffer-cap failures reset open streams
+  with an internal error so peers do not hang.
+- Bounded multi-read socket activation reduces per-read socket option overhead
+  on TLS connections by defaulting TLS sockets to sixteen reads per passive
+  refill while keeping cleartext sockets at single-read mode, configurable on
+  both clients and servers, and switching back to single-read mode during
+  error shutdowns.
+
 ## [0.23.0] - 2026-12-31
 
 ### Added
