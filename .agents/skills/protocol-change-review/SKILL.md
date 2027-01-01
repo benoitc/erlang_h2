@@ -78,6 +78,8 @@ the known abuse classes for this protocol, and bound every per-peer resource.
 
 ## Output
 
-State the result of each of the three checks in the PR/MR description or the
-hand-off: which suites ran and passed, which spec version was checked, and which
-abuse classes were considered. If one check was skipped, say so and why.
+State the result of each of the three checks in your reply to the maintainer or
+in the hand-off: which suites ran and passed, which spec version was checked,
+and which abuse classes were considered. If one check was skipped, say so and
+why. Keep the PR/MR description itself short and conversational; do not paste
+test counts, CI results, or diff walkthroughs into it.

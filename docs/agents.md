@@ -35,9 +35,9 @@ follows applies to you too, so read these first:
 ## Pull requests
 
 - One issue, one pull request, with its docs and CHANGELOG entry.
-- The description holds the intent, the solution in a few lines, and any
-  breaking change. No file-by-file walk, no test plan, no verification
-  section.
+- Keep PR descriptions short, concise, and conversational: explain what problem
+  is solved and what is done in a few plain sentences, plus any breaking change.
+  No diff walk, no file list, no test plan, and no test or CI results.
 - CHANGELOG entries and release notes are short, plain English, with no code
   and no internal names.
 

@@ -158,8 +158,9 @@ with the `h2` client, and `h2_goaway_interop_SUITE` uses curl. Logs are under
 
 - One issue, one pull request. Docs and the CHANGELOG entry go in the same
   pull request as the code.
-- The description states what was wrong and why it matters, the solution in a
-  few lines, and any breaking change. Do not walk through the diff.
+- Keep PR descriptions short, concise, and conversational: explain what problem
+  is solved and what is done in a few plain sentences, plus any breaking change.
+  Do not walk through the diff, list changed files, or paste test/CI results.
 - CHANGELOG entries are short and in plain English: what was wrong or what is
   new, and what it means for the user. No code, no internal names.
 - No breaking changes without the maintainer's agreement. Other projects
